@@ -8,7 +8,7 @@
 100% local-first BLE biometric dashboard for **Android & macOS** — SQLite, zero cloud, zero subscription.
 
 <p>
-  <a href="https://github.com/naivo-live/rawbeat/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/release-v1.2.0-00e5ff?style=for-the-badge" alt="Latest Release v1.2.0" /></a>
+  <a href="https://github.com/rahullkyadav1988-sys/rawbeat/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/release-v1.2.0-00e5ff?style=for-the-badge" alt="Latest Release v1.2.0" /></a>
   <img src="https://img.shields.io/badge/platform-Android%20APK%20%7C%20macOS%20DMG-2563eb?style=for-the-badge" alt="Platforms Android APK and macOS DMG" />
   <img src="https://img.shields.io/badge/storage-100%25%20Local%20SQLite-10d97d?style=for-the-badge" alt="100% Local SQLite" />
   <img src="https://img.shields.io/badge/privacy-Zero%20Cloud%20%C2%B7%20Zero%20Telemetry-7c6aff?style=for-the-badge" alt="Zero Cloud Zero Telemetry" />
@@ -63,8 +63,8 @@
 
 | Platform | Release Asset | Install |
 | --- | --- | --- |
-| **Android (API 26–35+)** | [`RawBeat-v1.2.0.apk`](https://github.com/naivo-live/rawbeat/releases/download/v1.2.0/RawBeat-v1.2.0.apk) | Download APK → allow unknown sources → install & grant Bluetooth permission |
-| **macOS (13.0+)** | [`RawBeat-v1.2.0.dmg`](https://github.com/naivo-live/rawbeat/releases/download/v1.2.0/RawBeat-v1.2.0.dmg) | Open DMG → drag `RawBeat.app` to Applications → launch |
+| **Android (API 26–35+)** | [`RawBeat-v1.2.0.apk`](https://github.com/rahullkyadav1988-sys/rawbeat/releases/download/v1.2.0/RawBeat-v1.2.0.apk) | Download APK → allow unknown sources → install & grant Bluetooth permission |
+| **macOS (13.0+)** | [`RawBeat-v1.2.0.dmg`](https://github.com/rahullkyadav1988-sys/rawbeat/releases/download/v1.2.0/RawBeat-v1.2.0.dmg) | Open DMG → drag `RawBeat.app` to Applications → launch |
 
 ### 3-Step Quick Start
 
