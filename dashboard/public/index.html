@@ -1,0 +1,547 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RawBeat — Local-First Biometric Telemetry</title>
+  <link rel="icon" type="image/png" href="/favicon.png?v=2" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <canvas id="pulseWebglCanvas" aria-hidden="true"></canvas>
+  <div class="film-grain" aria-hidden="true"></div>
+  <!-- Shared Volumetric SVG Gradients for 3D-lit Biometric Rings -->
+  <svg width="0" height="0" style="position:absolute;pointer-events:none" aria-hidden="true">
+    <defs>
+      <linearGradient id="gradRecovery" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#4affaa" />
+        <stop offset="55%" stop-color="#10d97d" />
+        <stop offset="100%" stop-color="#059669" />
+      </linearGradient>
+      <linearGradient id="gradRecoveryMid" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#ffd166" />
+        <stop offset="55%" stop-color="#f5a623" />
+        <stop offset="100%" stop-color="#d97706" />
+      </linearGradient>
+      <linearGradient id="gradStrain" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#00e5ff" />
+        <stop offset="50%" stop-color="#2e8cff" />
+        <stop offset="100%" stop-color="#1d4ed8" />
+      </linearGradient>
+      <linearGradient id="gradSleep" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#c4b5fd" />
+        <stop offset="55%" stop-color="#7c6aff" />
+        <stop offset="100%" stop-color="#4f46e5" />
+      </linearGradient>
+    </defs>
+  </svg>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-brand">
+        <img class="brand-logo" src="/rawbeat-logo.png?v=2" alt="RawBeat logo" width="36" height="36" />
+        <div>
+          <div class="brand-name">RawBeat</div>
+          <div class="brand-tag">Local Biometrics</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" role="tablist">
+        <button class="nav-item active" data-view="home" role="tab" aria-selected="true">
+          <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12l9-9 9 9"/><path d="M5 10v10h14V10"/></svg></span>
+          <span>Home</span>
+        </button>
+        <button class="nav-item" data-view="sleep" role="tab" aria-selected="false">
+          <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M21 12.8A9 9 0 1111.2 3a7 7 0 009.8 9.8z"/></svg></span>
+          <span>Sleep Studio</span>
+        </button>
+        <button class="nav-item" data-view="strain" role="tab" aria-selected="false">
+          <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg></span>
+          <span>Strain &amp; Live</span>
+        </button>
+        <button class="nav-item" data-view="breathe" role="tab" aria-selected="false">
+          <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/></svg></span>
+          <span>Breathe</span>
+        </button>
+        <button class="nav-item" data-view="trends" role="tab" aria-selected="false">
+          <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19h16"/><path d="M4 15l5-5 4 4 7-8"/></svg></span>
+          <span>Trends</span>
+        </button>
+        <button class="nav-item" data-view="journal" role="tab" aria-selected="false">
+          <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8M8 12h8M8 16h5"/></svg></span>
+          <span>Journal &amp; Insights</span>
+        </button>
+        <button class="nav-item" data-view="device" role="tab" aria-selected="false">
+          <span class="nav-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M2 12h3M19 12h3"/></svg></span>
+          <span>Data &amp; Device</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="footer-note">Local-First Biometric Telemetry</div>
+        <div class="footer-sub">Built by Rahull Yadav (Naivo)</div>
+        <div class="footer-sub" id="sidebarProfileName">Athlete &bull; Max HR 181</div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="viewTitle">Home</h1>
+          <span class="topbar-date" id="topbarDate">--</span>
+        </div>
+        <div class="topbar-pills">
+          <span class="badge badge-mid" id="demoModeBadge" hidden>DEMO MODE &middot; SYNTHETIC DATA</span>
+          <div class="status-chip ecg-chip">
+            <span class="pulse-dot" id="livePulseDot"></span>
+            <svg class="mini-ecg" viewBox="0 0 36 14" aria-hidden="true">
+              <polyline points="0,7 8,7 11,2 15,12 19,4 22,7 36,7" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            <span id="chipStrapText">WHOOP 4.0 Ready</span>
+          </div>
+          <div class="status-chip mono" id="chipBattery">Battery --%</div>
+          <div class="status-chip mono" id="chipCrc">CRC --%</div>
+          <a class="btn-ghost" href="/api/report?days=7" target="_blank" rel="noopener">Print Report</a>
+        </div>
+      </header>
+
+      <main class="content">
+        <!-- 1. HOME -->
+        <section id="view-home" class="view active">
+          <div class="trio-grid">
+            <article class="card ring-card ring-recovery">
+              <div class="ring-head">
+                <span class="eyebrow">Recovery <button class="info-btn" type="button" data-formula="recovery" title="Recovery formula">?</button></span>
+                <span class="badge badge-mid" id="recoveryBadge">Calibrating</span>
+              </div>
+              <div class="ring-container">
+                <svg class="radial-ring" viewBox="0 0 180 180">
+                  <circle class="ring-track" cx="90" cy="90" r="74" />
+                  <circle class="ring-progress" id="ringRecovery" cx="90" cy="90" r="74" />
+                </svg>
+                <div class="ring-center">
+                  <div class="ring-value" id="recoveryValue">--</div>
+                  <div class="ring-sub" id="recoverySub">Calibrating · Day 1 of 7</div>
+                </div>
+              </div>
+              <div class="ring-foot">
+                <div><span>HRV</span><strong id="recoveryHrv">--</strong></div>
+                <div><span>RHR</span><strong id="recoveryRhr">--</strong></div>
+                <div><span>Baseline</span><strong id="recoveryBase">1/7d</strong></div>
+              </div>
+            </article>
+
+            <article class="card ring-card ring-strain">
+              <div class="ring-head">
+                <span class="eyebrow">Day Strain <button class="info-btn" type="button" data-formula="strain" title="Strain formula">?</button></span>
+                <span class="badge badge-strain" id="strainBadge">Active</span>
+              </div>
+              <div class="ring-container">
+                <svg class="radial-ring" viewBox="0 0 180 180">
+                  <circle class="ring-track" cx="90" cy="90" r="74" />
+                  <circle class="ring-progress" id="ringStrain" cx="90" cy="90" r="74" />
+                </svg>
+                <div class="ring-center">
+                  <div class="ring-value" id="strainValue">0.0</div>
+                  <div class="ring-sub">of 21.0 target</div>
+                </div>
+              </div>
+              <div class="ring-foot">
+                <div><span>Avg HR</span><strong id="strainAvgHr">--</strong></div>
+                <div><span>Max HR</span><strong id="strainMaxHr">--</strong></div>
+                <div><span>Est kcal</span><strong id="strainKcal">--</strong></div>
+              </div>
+            </article>
+
+            <article class="card ring-card ring-sleep">
+              <div class="ring-head">
+                <span class="eyebrow">Sleep Performance</span>
+                <span class="badge badge-sleep" id="sleepBadge">Pending</span>
+              </div>
+              <div class="ring-container">
+                <svg class="radial-ring" viewBox="0 0 180 180">
+                  <circle class="ring-track" cx="90" cy="90" r="74" />
+                  <circle class="ring-progress" id="ringSleep" cx="90" cy="90" r="74" />
+                </svg>
+                <div class="ring-center">
+                  <div class="ring-value" id="sleepValue">--</div>
+                  <div class="ring-sub" id="sleepSub">No overnight data yet</div>
+                </div>
+              </div>
+              <div class="ring-foot">
+                <div><span>Need</span><strong id="sleepNeed">8.0h</strong></div>
+                <div><span>Actual</span><strong id="sleepActual">--</strong></div>
+                <div><span>Debt</span><strong id="sleepDebt">--</strong></div>
+              </div>
+            </article>
+          </div>
+
+          <div class="home-mid-grid">
+            <article class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Live Telemetry</h2>
+                  <p class="card-sub">Polling every 2s &bull; <span id="homeLiveMeta">0 samples</span></p>
+                </div>
+                <span class="badge badge-cyan" id="rrStatusPill">Awaiting optical RR lock</span>
+              </div>
+              <div class="live-hr-hero">
+                <div class="live-bpm-wrap">
+                  <span class="live-bpm-num" id="homeLiveBpm">--</span>
+                  <span class="live-bpm-unit">BPM</span>
+                </div>
+                <div class="spark-wrap"><canvas id="homeSparkChart"></canvas></div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Cardio &amp; Longevity <button class="info-btn" type="button" data-formula="zones" title="HR Zones formula">?</button></h2>
+                  <p class="card-sub" id="homeZoneMeta">Karvonen HR Zones</p>
+                </div>
+              </div>
+              <div class="zone-stacked-bar" id="homeZoneBar"></div>
+              <div class="zone-legend" id="homeZoneLegend"></div>
+              <div class="healthspan-box">
+                <div class="hs-head">
+                  <span>Weekly Zone 4&ndash;5 Healthspan</span>
+                  <strong class="mono" id="hsText">0.0 / 75 min</strong>
+                </div>
+                <div class="cal-track"><div class="cal-fill" id="hsFill" style="width:0%"></div></div>
+              </div>
+            </article>
+          </div>
+
+          <article class="card monitor-strip-wrap">
+            <div class="card-head">
+              <div>
+                <h2>Health Monitor <button class="info-btn" type="button" data-formula="hrv" title="HRV formula">?</button></h2>
+                <p class="card-sub">Compared against rolling personal baseline</p>
+              </div>
+              <span class="badge" id="hmOverallBadge">Calibrating</span>
+            </div>
+            <div class="monitor-strip">
+              <div class="monitor-item"><span>Resting HR</span><strong id="hmRhr">--</strong><small id="hmRhrFlag">bpm</small></div>
+              <div class="monitor-item"><span>HRV rMSSD</span><strong id="hmRmssd">--</strong><small id="hmHrvFlag">ms</small></div>
+              <div class="monitor-item"><span>SDNN</span><strong id="hmSdnn">--</strong><small>ms</small></div>
+              <div class="monitor-item"><span>Resp Rate</span><strong id="hmResp">--</strong><small>br/min</small></div>
+              <div class="monitor-item"><span>Battery</span><strong id="hmBattery">--</strong><small>2A19</small></div>
+              <div class="monitor-item"><span>CRC Integrity</span><strong id="hmCrc">--</strong><small id="hmCrcSub">0/0 pkts</small></div>
+            </div>
+          </article>
+        </section>
+
+        <!-- 2. SLEEP STUDIO -->
+        <section id="view-sleep" class="view">
+          <div class="two-col">
+            <article class="card ring-card ring-sleep">
+              <div class="ring-head">
+                <span class="eyebrow">Sleep Performance</span>
+                <span class="badge badge-sleep" id="sleepTabBadge">No Overnight Data</span>
+              </div>
+              <div class="ring-container">
+                <svg class="radial-ring" viewBox="0 0 180 180">
+                  <circle class="ring-track" cx="90" cy="90" r="74" />
+                  <circle class="ring-progress" id="ringSleepTab" cx="90" cy="90" r="74" />
+                </svg>
+                <div class="ring-center">
+                  <div class="ring-value" id="sleepTabValue">--</div>
+                  <div class="ring-sub">performance</div>
+                </div>
+              </div>
+              <div class="ring-foot">
+                <div><span>Need</span><strong id="sleepTabNeed">8.0h</strong></div>
+                <div><span>Actual</span><strong id="sleepTabActual">--</strong></div>
+                <div><span>Debt</span><strong id="sleepTabDebt">--</strong></div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Sleep Architecture &amp; Hypnogram</h2>
+                  <p class="card-sub">Efficiency &bull; Consistency &bull; Stages</p>
+                </div>
+              </div>
+              <div class="sleep-mini-grid">
+                <div class="diag-stat"><span>Efficiency</span><strong id="sleepTabEff">--</strong></div>
+                <div class="diag-stat"><span>Consistency</span><strong id="sleepTabCons">--</strong></div>
+              </div>
+              <div class="sleep-empty-panel">
+                <h3>Overnight Detection Ready</h3>
+                <p id="sleepEmptyReason">No overnight data yet. Auto-detection activates at &ge;3 continuous hours of low-HR recording (or import a WHOOP CSV in Data &amp; Device).</p>
+                <div class="stage-legend">
+                  <span class="stage-pill st-awake">Awake</span>
+                  <span class="stage-pill st-light">Light</span>
+                  <span class="stage-pill st-sws">SWS</span>
+                  <span class="stage-pill st-rem">REM</span>
+                </div>
+              </div>
+            </article>
+          </div>
+        </section>
+
+        <!-- 3. STRAIN & LIVE -->
+        <section id="view-strain" class="view">
+          <div class="strain-top-grid">
+            <article class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Live Heart Rate Waveform</h2>
+                  <p class="card-sub">Hover to inspect exact BPM and UTC timestamp</p>
+                </div>
+                <div class="mono muted" id="strainChartMeta">--</div>
+              </div>
+              <div class="chart-wrap lg">
+                <canvas id="strainLiveChart"></canvas>
+                <div class="chart-tooltip" id="strainTooltip"></div>
+                <div class="empty-overlay" id="strainChartEmpty">No HR samples recorded yet.</div>
+              </div>
+            </article>
+
+            <article class="card ring-card ring-strain">
+              <div class="ring-head"><span class="eyebrow">Day Strain</span><span class="badge badge-strain">0 &ndash; 21</span></div>
+              <div class="ring-container">
+                <svg class="radial-ring" viewBox="0 0 180 180">
+                  <circle class="ring-track" cx="90" cy="90" r="74" />
+                  <circle class="ring-progress" id="ringStrainTab" cx="90" cy="90" r="74" />
+                </svg>
+                <div class="ring-center">
+                  <div class="ring-value" id="strainTabValue">0.0</div>
+                  <div class="ring-sub" id="strainTabActive">0.0 active min</div>
+                </div>
+              </div>
+              <div class="ring-foot">
+                <div><span>Avg HR</span><strong id="strainTabAvg">--</strong></div>
+                <div><span>Max HR</span><strong id="strainTabMax">--</strong></div>
+                <div><span>Est kcal</span><strong id="strainTabKcal">--</strong></div>
+              </div>
+            </article>
+          </div>
+
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2>Karvonen Heart Rate Zones (1&ndash;5)</h2>
+                <p class="card-sub" id="zonesSubText">Calculated using HRmax &amp; resting HR</p>
+              </div>
+            </div>
+            <div class="zones-list" id="zonesList"></div>
+          </article>
+
+          <article class="card">
+            <div class="card-head"><div><h2>Recorded Sessions</h2><p class="card-sub">Click a session card to open its full trace drawer</p></div></div>
+            <div class="sessions-grid" id="sessionsCards"><div class="empty-state">Loading sessions...</div></div>
+          </article>
+        </section>
+
+        <!-- 4. BREATHE -->
+        <section id="view-breathe" class="view">
+          <div class="two-col">
+            <article class="card breathe-card">
+              <div class="card-head">
+                <div>
+                  <h2>Guided HRV Coherence</h2>
+                  <p class="card-sub">Live BPM &amp; rMSSD overlay saved to <code>breathe_sessions</code></p>
+                </div>
+                <span class="badge badge-cyan" id="breatheLiveBadge">Live HR: --</span>
+              </div>
+
+              <div class="breathe-controls">
+                <select id="breatheProtocol" class="input-select">
+                  <option value="4,0,6,0|Resonant Coherence (4/6)">Resonant Coherence (4s in / 6s out)</option>
+                  <option value="4,4,4,4|Box Breathing (4-4-4-4)">Box Breathing (4-4-4-4)</option>
+                  <option value="4,7,8,0|4-7-8 Down-Regulate">4-7-8 Down-Regulate</option>
+                </select>
+                <select id="breatheDuration" class="input-select">
+                  <option value="120">2 min</option>
+                  <option value="180">3 min</option>
+                  <option value="300">5 min</option>
+                </select>
+              </div>
+
+              <div class="orb-stage">
+                <div class="breathe-orb" id="breatheOrb">
+                  <div class="orb-inner">
+                    <div class="orb-phase" id="breathePhase">Ready</div>
+                    <div class="orb-timer mono" id="breatheTimer">02:00</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="breathe-actions">
+                <button class="btn-primary" id="breatheStartBtn">Start Session</button>
+                <button class="btn-secondary" id="breatheStopBtn" disabled>Stop &amp; Save</button>
+              </div>
+              <div class="save-feedback" id="breatheFeedback"></div>
+            </article>
+
+            <article class="card">
+              <div class="card-head"><div><h2>Breathe Session History</h2><p class="card-sub">Pre vs. post HR and HRV rMSSD deltas</p></div></div>
+              <div id="breatheHistory" class="journal-history"><div class="empty-state">No guided breathing sessions logged yet.</div></div>
+            </article>
+          </div>
+        </section>
+
+        <!-- 5. TRENDS -->
+        <section id="view-trends" class="view">
+          <article class="card">
+            <div class="card-head wrap">
+              <div>
+                <h2>Trends &amp; Baseline Calibration</h2>
+                <p class="card-sub">Merged daily metrics from native SQLite &amp; optional CSV imports</p>
+              </div>
+              <div class="segmented" id="trendRangeSwitch">
+                <button class="seg-btn active" data-days="7">7D</button>
+                <button class="seg-btn" data-days="30">30D</button>
+              </div>
+            </div>
+            <div class="calibration-bar">
+              <div class="cal-head"><span>Baseline Calibration Progress</span><strong class="mono" id="calText">Day 1 of 7</strong></div>
+              <div class="cal-track"><div class="cal-fill" id="calFill" style="width:14%"></div></div>
+            </div>
+            <div class="subtabs" id="trendMetricTabs">
+              <button class="subtab active" data-metric="avg_hr">Resting / Avg HR</button>
+              <button class="subtab" data-metric="hrv_rmssd">HRV rMSSD</button>
+              <button class="subtab" data-metric="strain">Day Strain</button>
+              <button class="subtab" data-metric="sleep_minutes">Sleep (min)</button>
+              <button class="subtab" data-metric="sample_count">Sample Coverage</button>
+            </div>
+            <div class="chart-wrap lg">
+              <canvas id="trendsChart"></canvas>
+              <div class="chart-tooltip" id="trendsTooltip"></div>
+              <div class="empty-overlay" id="trendsEmpty">No data in selected window.</div>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-head"><div><h2>Intraday Stress Monitor</h2><p class="card-sub">HR elevation proxy (0.0&ndash;3.0) from today&rsquo;s recorded samples</p></div></div>
+            <div class="chart-wrap">
+              <canvas id="stressChart"></canvas>
+              <div class="chart-tooltip" id="stressTooltip"></div>
+              <div class="empty-overlay" id="stressEmpty">No intraday samples available.</div>
+            </div>
+          </article>
+        </section>
+
+        <!-- 6. JOURNAL & INSIGHTS -->
+        <section id="view-journal" class="view">
+          <div class="two-col">
+            <article class="card">
+              <div class="card-head wrap">
+                <div><h2>Daily Journal</h2><p class="card-sub">Saved to <code>data/naivo_pulse_app.sqlite</code></p></div>
+                <input type="date" id="journalDate" class="input-date" />
+              </div>
+              <div class="habit-grid" id="habitGrid"></div>
+              <div class="field-group">
+                <label for="journalNote">Day / Session Notes</label>
+                <textarea id="journalNote" rows="3" placeholder="Optional context..."></textarea>
+              </div>
+              <div class="form-actions">
+                <button class="btn-primary" id="saveJournalBtn">Save Journal Entry</button>
+                <span class="save-feedback" id="journalFeedback"></span>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <div><h2>Behavior Insights</h2><p class="card-sub" id="journalDaysMeta">0 days logged &bull; needs 5 yes / 5 no per habit</p></div>
+              </div>
+              <div id="insightsList" class="insights-list"></div>
+            </article>
+          </div>
+        </section>
+
+        <!-- 7. DATA, REPORTS & DIAGNOSTICS -->
+        <section id="view-device" class="view">
+          <div class="two-col">
+            <article class="card">
+              <div class="card-head"><div><h2>Profile Settings</h2><p class="card-sub">Tanaka HRmax default: <code>208 - 0.7 &times; age</code></p></div></div>
+              <form id="profileForm">
+                <div class="form-row-2">
+                  <div class="field-group"><label for="profName">Display Name</label><input type="text" id="profName" required /></div>
+                  <div class="field-group"><label for="profAge">Age</label><input type="number" id="profAge" min="12" max="100" required /></div>
+                </div>
+                <div class="form-row">
+                  <div class="field-group"><label for="profMaxHr">Max HR (bpm)</label><input type="number" id="profMaxHr" min="120" max="230" required /></div>
+                  <div class="field-group"><label for="profRhrTarget">RHR Target</label><input type="number" id="profRhrTarget" min="30" max="120" required /></div>
+                  <div class="field-group"><label for="profSleepNeed">Sleep Need (h)</label><input type="number" id="profSleepNeed" min="4" max="12" step="0.25" required /></div>
+                </div>
+                <div class="field-group"><label for="profZ45">Weekly Zone 4&ndash;5 Goal (min)</label><input type="number" id="profZ45" min="10" max="600" required /></div>
+                <div class="form-actions">
+                  <button type="submit" class="btn-primary">Save Profile</button>
+                  <span class="save-feedback" id="profileFeedback"></span>
+                </div>
+              </form>
+            </article>
+
+            <article class="card">
+              <div class="card-head"><div><h2>Import / Export &amp; Reports</h2><p class="card-sub">Seed historical baselines from WHOOP CSV</p></div></div>
+              <div class="field-group">
+                <label for="csvFileInput">Import WHOOP / Daily Metrics CSV</label>
+                <input type="file" id="csvFileInput" accept=".csv,text/csv" />
+              </div>
+              <div class="form-actions wrap">
+                <button type="button" class="btn-primary" id="importCsvBtn">Upload &amp; Import CSV</button>
+                <a class="btn-secondary" href="/api/export/csv?days=30">Export 30D CSV</a>
+                <a class="btn-secondary" href="/api/report?days=7" target="_blank" rel="noopener">Printable PDF Report</a>
+              </div>
+              <div class="save-feedback" id="importFeedback" style="margin-top:10px"></div>
+            </article>
+          </div>
+
+          <article class="card">
+            <div class="card-head">
+              <div><h2>History Probe (<code>0x2F</code> &amp; <code>0x31</code>) Preview</h2><p class="card-sub">Offline zero-trim analysis from <code>captures/whoop_history_test_20261231T050711Z.jsonl</code></p></div>
+            </div>
+            <div id="historyProbeBody" class="diag-stats">Loading probe summary...</div>
+          </article>
+
+          <article class="card">
+            <div class="card-head wrap">
+              <div><h2>Raw 0xAA Packet Stream</h2><p class="card-sub">Read-only <code>raw_packets</code></p></div>
+              <div class="filter-chips" id="rawTypeFilters">
+                <button class="filter-chip active" data-type="all">All</button>
+                <button class="filter-chip" data-type="0x28">0x28 Live</button>
+                <button class="filter-chip" data-type="0x24">0x24 ACK</button>
+                <button class="filter-chip" data-type="0x30">0x30 Event</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table mono-table">
+                <thead><tr><th>ID</th><th>Timestamp</th><th>Char</th><th>Type</th><th>Len</th><th>CRC</th><th>Hex</th></tr></thead>
+                <tbody id="rawTableBody"><tr><td colspan="7" class="table-empty">Loading...</td></tr></tbody>
+              </table>
+            </div>
+          </article>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Formula Popover -->
+  <div class="formula-popover" id="formulaPopover" hidden>
+    <div class="fp-head"><strong id="fpTitle">Formula</strong><button class="icon-close sm" id="fpClose">&times;</button></div>
+    <p id="fpBody"></p>
+  </div>
+
+  <!-- Session Drawer -->
+  <div class="drawer-backdrop" id="sessionDrawerBackdrop" hidden>
+    <aside class="drawer" role="dialog" aria-modal="true">
+      <div class="drawer-head">
+        <div><h2 id="drawerTitle">Session --</h2><p class="card-sub" id="drawerSub">--</p></div>
+        <button class="icon-close" id="drawerCloseBtn">&times;</button>
+      </div>
+      <div class="drawer-stats" id="drawerStats"></div>
+      <div class="chart-wrap lg">
+        <canvas id="drawerChart"></canvas>
+        <div class="chart-tooltip" id="drawerTooltip"></div>
+        <div class="empty-overlay" id="drawerChartEmpty">No HR samples.</div>
+      </div>
+    </aside>
+  </div>
+
+  <script src="/pulse-webgl.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

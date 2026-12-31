@@ -1,0 +1,6 @@
+# Disclaimer & Legal Notice
+
+1. **Independent Interoperability Project:** RawBeat is an independent, unofficial open-source project built for personal interoperability and local data ownership. It is **not** affiliated with, endorsed by, or sponsored by WHOOP, Inc. Any mention of "WHOOP 4.0" is strictly nominative to describe compatible hardware.
+2. **100% Original Code & Local Ownership:** RawBeat contains zero vendor firmware, proprietary binaries, logos, cloud keys, or paywall bypasses. It reads local Bluetooth Low Energy (BLE) packets directly from hardware owned by the user and stores them on the user's own device. RawBeat intentionally never sends buffer-trim (`0x17`), clock-set (`0x0A`), or firmware/configuration commands.
+3. **Not a Medical Device:** RawBeat is not a medical device and is not intended to diagnose, treat, cure, or prevent any disease or health condition. All derived scores use transparent, documented open formulas (Tanaka HRmax, Karvonen %HRR, Banister TRIMP-inspired strain, and Task Force HRV rMSSD/SDNN) for informational and personal wellness exploration only—never clinical advice.
+4. **Good-Faith Contact:** If you are a rights holder or hardware vendor with a good-faith question or concern regarding this repository, please open an issue or contact the maintainer directly.

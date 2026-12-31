@@ -1,0 +1,28 @@
+# Private local biometric telemetry (NEVER commit)
+data/*.sqlite*
+captures/
+*.jsonl
+
+# Build artifacts & local tooling
+dist/
+*.dmg
+*.apk
+.system_generated/
+Logs/
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
+*.log
+*.webm
+
+# Android local build state
+android/.gradle/
+android/app/build/
+android/build/
+android/local.properties
+android/.idea/
+*.jks
+*.keystore
+WhoopScanner.app/
+WhoopScanner.app/
