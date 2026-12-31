@@ -551,6 +551,31 @@ def fetch_today() -> dict[str, Any]:
     sleep_need_hours = float(profile["sleep_need_hours"])
     weekly_goal_min = int(profile["weekly_z45_goal_min"])
     imported_map = _fetch_imported_map()
+    today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+    if not DB_PATH.exists():
+        sleep = analytics.detect_overnight_sleep([], sleep_need_hours=sleep_need_hours, imported_sleep=imported_map.get(today_prefix))
+        strain = analytics.compute_zones_and_strain([], max_hr=max_hr, rhr=None)
+        recovery = analytics.compute_recovery(None, None, [], [], 0, 7)
+        return {
+            "demo_mode": DEMO_MODE,
+            "ble_status": "Scanning for BLE strap...",
+            "date": today_prefix,
+            "profile": profile,
+            "is_recording": False,
+            "recovery": recovery,
+            "strain": strain,
+            "sleep": sleep,
+            "weekly_healthspan": {"zone45_minutes": 0.0, "goal_minutes": weekly_goal_min, "pct": 0.0},
+            "health_monitor": {
+                "live_bpm": None, "live_timestamp": None, "rhr": None, "rhr_flag": "calibrating",
+                "hrv_rmssd": None, "hrv_flag": "calibrating", "hrv_sdnn": None, "overall_flag": "calibrating",
+                "respiratory_rate": None, "battery": None, "crc_pct": None,
+                "crc_valid_packets": 0, "total_packets": 0, "sensor_status": None,
+                "rr_count_latest": 0, "rr_locked": False,
+            },
+            "stress_series": [],
+        }
 
     with open_readonly_db() as conn:
         latest_sample = conn.execute("SELECT * FROM hr_samples ORDER BY id DESC LIMIT 1;").fetchone()
@@ -733,29 +758,28 @@ def fetch_trends(days: int) -> dict[str, Any]:
     imported_map = _fetch_imported_map()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=safe_days - 1)).strftime("%Y-%m-%d")
 
-    with open_readonly_db() as conn:
-        rows = conn.execute(
-            "SELECT * FROM hr_samples WHERE substr(received_at_utc, 1, 10) >= ? ORDER BY id ASC;",
-            (cutoff,),
-        ).fetchall()
-        rr_rows_all = conn.execute(
-            """
-            SELECT h.received_at_utc, r.device_timestamp_utc, r.rr_index, r.rr_ms, r.is_valid_for_hrv
-            FROM rr_intervals r
-            JOIN hr_samples h ON h.id = r.hr_sample_id
-            WHERE substr(h.received_at_utc, 1, 10) >= ?
-            ORDER BY r.device_timestamp_utc ASC, r.hr_sample_id ASC, r.rr_index ASC;
-            """,
-            (cutoff,),
-        ).fetchall()
-
     by_day: dict[str, list[sqlite3.Row]] = defaultdict(list)
-    for r in rows:
-        by_day[str(r["received_at_utc"])[:10]].append(r)
-
     rr_by_day: dict[str, list[sqlite3.Row]] = defaultdict(list)
-    for r in rr_rows_all:
-        rr_by_day[str(r["received_at_utc"])[:10]].append(r)
+    if DB_PATH.exists():
+        with open_readonly_db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM hr_samples WHERE substr(received_at_utc, 1, 10) >= ? ORDER BY id ASC;",
+                (cutoff,),
+            ).fetchall()
+            rr_rows_all = conn.execute(
+                """
+                SELECT h.received_at_utc, r.device_timestamp_utc, r.rr_index, r.rr_ms, r.is_valid_for_hrv
+                FROM rr_intervals r
+                JOIN hr_samples h ON h.id = r.hr_sample_id
+                WHERE substr(h.received_at_utc, 1, 10) >= ?
+                ORDER BY r.device_timestamp_utc ASC, r.hr_sample_id ASC, r.rr_index ASC;
+                """,
+                (cutoff,),
+            ).fetchall()
+        for r in rows:
+            by_day[str(r["received_at_utc"])[:10]].append(r)
+        for r in rr_rows_all:
+            rr_by_day[str(r["received_at_utc"])[:10]].append(r)
 
     series = []
     days_with_data = 0
@@ -840,6 +864,21 @@ def fetch_insights() -> dict[str, Any]:
 
 
 def fetch_overview() -> dict[str, Any]:
+    if not DB_PATH.exists():
+        return {
+            "ble_status": "Scanning for BLE strap...",
+            "latest_sample": None,
+            "latest_session": None,
+            "battery_pct": None,
+            "total_packets": 0,
+            "crc_valid_packets": 0,
+            "crc_valid_pct": None,
+            "total_samples": 0,
+            "total_rr_intervals": 0,
+            "total_sessions": 0,
+            "hrv": {"rmssd_ms": None, "sdnn_ms": None, "valid_rr_count": 0},
+            "db_path": str(DB_PATH),
+        }
     with open_readonly_db() as conn:
         latest_sample = conn.execute("SELECT * FROM hr_samples ORDER BY id DESC LIMIT 1;").fetchone()
         latest_session = conn.execute("SELECT * FROM sessions ORDER BY id DESC LIMIT 1;").fetchone()
@@ -909,6 +948,8 @@ def fetch_overview() -> dict[str, Any]:
 
 def fetch_live(since_id: int | None, limit: int) -> dict[str, Any]:
     safe_limit = max(1, min(limit, 1000))
+    if not DB_PATH.exists():
+        return {"count": 0, "last_id": since_id or 0, "samples": [], "ble_status": "Scanning for BLE strap..."}
     with open_readonly_db() as conn:
         if since_id is not None and since_id > 0:
             rows = conn.execute(
@@ -942,6 +983,8 @@ def fetch_live(since_id: int | None, limit: int) -> dict[str, Any]:
 
 
 def fetch_sessions() -> dict[str, Any]:
+    if not DB_PATH.exists():
+        return {"count": 0, "sessions": []}
     with open_readonly_db() as conn:
         rows = conn.execute(
             """
@@ -1017,6 +1060,8 @@ def fetch_session_detail(session_id: int) -> dict[str, Any] | None:
 
 def fetch_raw_packets(limit: int, type_filter: str | None = None) -> dict[str, Any]:
     safe_limit = max(1, min(limit, 500))
+    if not DB_PATH.exists():
+        return {"count": 0, "packets": []}
     with open_readonly_db() as conn:
         if type_filter and type_filter.lower() != "all":
             target_type = int(type_filter, 16) if type_filter.lower().startswith("0x") else int(type_filter)
@@ -1636,9 +1681,20 @@ class PulseHandler(SimpleHTTPRequestHandler):
 
 
 def main() -> None:
-    global PORT, DEMO_MODE, DB_PATH, APP_DB_PATH
+    global PORT, DEMO_MODE, DATA_DIR, DB_PATH, APP_DB_PATH
 
     args = sys.argv[1:]
+    db_override = os.environ.get("RAWBEAT_DB_PATH")
+    if "--db" in args:
+        idx = args.index("--db")
+        if idx + 1 < len(args):
+            db_override = args[idx + 1]
+    if db_override:
+        DB_PATH = Path(db_override).expanduser().resolve()
+        DATA_DIR = DB_PATH.parent
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        APP_DB_PATH = DATA_DIR / "naivo_pulse_app.sqlite"
+
     if "--demo" in args:
         DEMO_MODE = True
         DB_PATH = DATA_DIR / "demo_rawbeat.sqlite"

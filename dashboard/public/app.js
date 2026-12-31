@@ -153,7 +153,7 @@
     const demoBadge = el("demoModeBadge");
     if (demoBadge) demoBadge.hidden = !data.demo_mode;
     el("livePulseDot").classList.toggle("live", Boolean(data.is_recording));
-    el("chipStrapText").textContent = data.demo_mode ? "Demo Strap" : (data.is_recording ? "Recording Live" : "Strap Ready");
+    el("chipStrapText").textContent = data.demo_mode ? "Demo Strap" : (data.is_recording ? "Recording Live" : (data.ble_status || "Scanning for BLE strap..."));
     el("chipBattery").textContent = hm.battery != null ? `Battery ${hm.battery}%` : "Battery --%";
     el("chipCrc").textContent = hm.crc_pct != null ? `CRC ${hm.crc_pct.toFixed(1)}%` : "CRC --%";
     el("breatheLiveBadge").textContent = `Live HR: ${hm.live_bpm ?? "--"} bpm | rMSSD: ${hm.hrv_rmssd ?? "--"}`;

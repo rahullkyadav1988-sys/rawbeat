@@ -8,8 +8,20 @@ final class PulseDatabase {
     private var db: OpaquePointer?
 
     init(relativePath: String = "data/naivo_pulse.sqlite") {
-        let cwd = FileManager.default.currentDirectoryPath
-        self.dbPath = (cwd as NSString).appendingPathComponent(relativePath)
+        // Prefer explicit --db <path> CLI arg or RAWBEAT_DB_PATH env var when launched from RawBeat.app
+        var explicitPath: String? = ProcessInfo.processInfo.environment["RAWBEAT_DB_PATH"]
+        let args = CommandLine.arguments
+        if let idx = args.firstIndex(of: "--db"), idx + 1 < args.count {
+            explicitPath = args[idx + 1]
+        }
+        if let explicit = explicitPath, !explicit.isEmpty {
+            self.dbPath = (explicit as NSString).expandingTildeInPath
+        } else if relativePath.hasPrefix("/") {
+            self.dbPath = relativePath
+        } else {
+            let cwd = FileManager.default.currentDirectoryPath
+            self.dbPath = (cwd as NSString).appendingPathComponent(relativePath)
+        }
     }
 
     deinit {
