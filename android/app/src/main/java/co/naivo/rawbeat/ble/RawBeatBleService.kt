@@ -14,13 +14,17 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import co.naivo.rawbeat.analytics.HrvCalculator
 import co.naivo.rawbeat.data.PulseDatabase
@@ -82,6 +86,9 @@ class RawBeatBleService : Service() {
 
         private const val CHANNEL_ID = "rawbeat_ble"
         private const val NOTIF_ID = 1001
+        private const val TAG = "RawBeatBLE"
+        private const val PREFS_NAME = "rawbeat_ble_prefs"
+        private const val KEY_LAST_MAC = "last_mac_address"
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -93,6 +100,7 @@ class RawBeatBleService : Service() {
     private var db: PulseDatabase? = null
     private var sessionId: Long = -1L
     private var cmdSeq = 1
+    private var scanTimeoutRunnable: Runnable? = null
     private val hrvCalc = HrvCalculator()
 
     override fun onCreate() {
@@ -141,22 +149,87 @@ class RawBeatBleService : Service() {
     private fun adapter(): BluetoothAdapter? =
         (getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
 
+    private fun prefs() = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun cancelScanTimeout() {
+        scanTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        scanTimeoutRunnable = null
+    }
+
     private fun startScan() {
         val a = adapter() ?: return updateState { it.copy(status = "Bluetooth unavailable") }
-        updateState { it.copy(status = "Scanning...") }
-        val scanner = a.bluetoothLeScanner ?: return
-        scanner.startScan(scanCallback)
-        mainHandler.postDelayed({ scanner.stopScan(scanCallback) }, 15_000L)
+        cancelScanTimeout()
+        updateState { it.copy(status = "Scanning (unfiltered BLE)...") }
+        val scanner = a.bluetoothLeScanner ?: run {
+            Log.d(TAG, "BluetoothLeScanner unavailable")
+            updateState { it.copy(status = "BLE scanner unavailable") }
+            return
+        }
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .build()
+        val filters = emptyList<ScanFilter>()
+        Log.d(TAG, "Starting unfiltered BLE scan (lastMac=${prefs().getString(KEY_LAST_MAC, null)})")
+        scanner.startScan(filters, settings, scanCallback)
+        val timeout = Runnable {
+            scanTimeoutRunnable = null
+            try {
+                scanner.stopScan(scanCallback)
+            } catch (_: Exception) { }
+            if (gatt == null && !BleStateBus.state.value.connected) {
+                Log.d(TAG, "Scan timeout reached (15s); no matching strap found")
+                updateState { it.copy(status = "Scan finished (no matching strap found)") }
+            }
+        }
+        scanTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, 15_000L)
     }
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val name = (result.scanRecord?.deviceName ?: result.device.name ?: "").trim()
-            if (name.uppercase().contains("WHOOP") && gatt == null) {
-                adapter()?.bluetoothLeScanner?.stopScan(this)
-                updateState { it.copy(status = "Connecting to $name...", deviceName = name) }
-                gatt = result.device.connectGatt(this@RawBeatBleService, true, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            if (gatt != null) return
+            val scanName = result.scanRecord?.deviceName?.trim().orEmpty()
+            val devName = result.device.name?.trim().orEmpty()
+            val displayName = scanName.ifEmpty { devName }.ifEmpty { "Unknown" }
+            val address = result.device.address.orEmpty()
+            val serviceUuids = result.scanRecord?.serviceUuids.orEmpty()
+            val uuidStrings = serviceUuids.map { it.uuid.toString().uppercase() }
+
+            val matchesServiceUuid = uuidStrings.any {
+                it.contains("61080001") || it.contains("61080000")
             }
+            val matchesName = devName.uppercase().startsWith("WHOOP") ||
+                scanName.uppercase().startsWith("WHOOP")
+            val lastMac = prefs().getString(KEY_LAST_MAC, null)
+            val matchesLastMac = !lastMac.isNullOrBlank() && lastMac.equals(address, ignoreCase = true)
+
+            if (matchesServiceUuid || matchesName || matchesLastMac) {
+                cancelScanTimeout()
+                Log.d(
+                    TAG,
+                    "Match found: name=$displayName address=$address rssi=${result.rssi} serviceUuids=$serviceUuids " +
+                        "(byUuid=$matchesServiceUuid, byName=$matchesName, byMac=$matchesLastMac)"
+                )
+                adapter()?.bluetoothLeScanner?.stopScan(this)
+                updateState {
+                    it.copy(
+                        status = "Matched $displayName ($address, ${result.rssi} dBm) • Connecting...",
+                        deviceName = displayName,
+                    )
+                }
+                gatt = result.device.connectGatt(
+                    this@RawBeatBleService,
+                    false,
+                    gattCallback,
+                    BluetoothDevice.TRANSPORT_LE,
+                )
+            }
+        }
+
+        override fun onScanFailed(errorCode: Int) {
+            cancelScanTimeout()
+            Log.d(TAG, "onScanFailed: errorCode=$errorCode")
+            updateState { it.copy(status = "Scan failed (code=$errorCode)") }
         }
     }
 
@@ -183,10 +256,25 @@ class RawBeatBleService : Service() {
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                updateState { it.copy(status = "Connected • Discovering GATT", connected = true) }
+            Log.d(TAG, "onConnectionStateChange: status=$status newState=$newState device=${g.device.address}")
+            if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
+                cancelScanTimeout()
+                prefs().edit().putString(KEY_LAST_MAC, g.device.address).apply()
                 hrvCalc.reset()
-                g.discoverServices()
+                gattBusy = false
+                gattQueue.clear()
+                updateState { it.copy(status = "Connected • Negotiating MTU...", connected = true) }
+                // Strict sequential chain: requestMtu -> discoverServices -> read 2A19 -> CCCD 0003/04/05 -> commands
+                enqueueGatt {
+                    Log.d(TAG, "Requesting MTU 247")
+                    if (!g.requestMtu(247)) {
+                        Log.d(TAG, "requestMtu returned false; proceeding to discoverServices")
+                        completeGattOp()
+                        enqueueGatt {
+                            if (!g.discoverServices()) completeGattOp()
+                        }
+                    }
+                }
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 gattBusy = false
                 gattQueue.clear()
@@ -194,46 +282,85 @@ class RawBeatBleService : Service() {
                     db?.endSession(sessionId, Instant.now().toString(), BleStateBus.state.value.batteryPct)
                     sessionId = -1L
                 }
-                updateState { it.copy(status = "Disconnected", connected = false, recording = false) }
+                g.close()
+                if (gatt === g) gatt = null
+                updateState { it.copy(status = "Disconnected (status=$status)", connected = false, recording = false) }
+            }
+        }
+
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            Log.d(TAG, "onMtuChanged: mtu=$mtu status=$status")
+            completeGattOp()
+            enqueueGatt {
+                Log.d(TAG, "Starting discoverServices()")
+                updateState { it.copy(status = "Discovering GATT services...") }
+                if (!g.discoverServices()) {
+                    Log.d(TAG, "discoverServices() returned false")
+                    completeGattOp()
+                }
             }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            Log.d(TAG, "onServicesDiscovered: status=$status services=${g.services.map { it.uuid }}")
+            completeGattOp()
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                updateState { it.copy(status = "Service discovery failed (status=$status)") }
+                return
+            }
+
             val prop = g.getService(PROPRIETARY_SERVICE)
             cmdChar = prop?.getCharacteristic(CMD_TO_STRAP)
             batteryChar = g.getService(BATTERY_SERVICE)?.getCharacteristic(BATTERY_LEVEL)
 
             batteryChar?.let { b ->
-                enqueueGatt { g.readCharacteristic(b) }
+                enqueueGatt {
+                    Log.d(TAG, "Reading battery 2A19")
+                    if (!g.readCharacteristic(b)) completeGattOp()
+                }
             }
 
             // Strictly sequential CCCD notifications for 0003, 0004, 0005 (0007 left unsubscribed)
-            listOf(CMD_FROM_STRAP, EVENTS_CHAR, DATA_FROM_STRAP).forEach { uuid ->
-                prop?.getCharacteristic(uuid)?.let { ch ->
-                    enqueueGatt {
-                        g.setCharacteristicNotification(ch, true)
-                        val desc = ch.getDescriptor(CCCD)
-                        if (desc != null) {
-                            desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                            g.writeDescriptor(desc)
-                        } else {
+            val notifyChars = listOf(CMD_FROM_STRAP, EVENTS_CHAR, DATA_FROM_STRAP)
+                .mapNotNull { prop?.getCharacteristic(it) }
+            notifyChars.forEachIndexed { idx, ch ->
+                enqueueGatt {
+                    Log.d(TAG, "Enabling CCCD notify for ${ch.uuid} (${idx + 1}/${notifyChars.size})")
+                    g.setCharacteristicNotification(ch, true)
+                    val desc = ch.getDescriptor(CCCD)
+                    if (desc != null) {
+                        desc.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                        if (!g.writeDescriptor(desc)) {
+                            Log.d(TAG, "writeDescriptor returned false for ${ch.uuid}")
                             completeGattOp()
                         }
+                    } else {
+                        completeGattOp()
                     }
                 }
             }
-            updateState { it.copy(status = "Ready (subscribed 0003/04/05)") }
+            if (notifyChars.isNotEmpty()) {
+                enqueueGatt {
+                    updateState { it.copy(status = "Ready (subscribed 0003/04/05)") }
+                    Log.d(TAG, "GATT setup complete; ready for commands — auto-starting TOGGLE_REALTIME_HR ON")
+                    completeGattOp()
+                    sendToggleHr(true)
+                }
+            }
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            Log.d(TAG, "onDescriptorWrite: char=${descriptor.characteristic?.uuid} status=$status")
             completeGattOp()
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            Log.d(TAG, "onCharacteristicWrite: char=${characteristic.uuid} status=$status")
             completeGattOp()
         }
 
         override fun onCharacteristicRead(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            Log.d(TAG, "onCharacteristicRead: char=${characteristic.uuid} status=$status")
             if (characteristic.uuid == BATTERY_LEVEL) {
                 val pct = characteristic.value?.firstOrNull()?.let { it.toInt() and 0xFF }
                 if (pct != null) updateState { it.copy(batteryPct = pct) }
@@ -244,6 +371,7 @@ class RawBeatBleService : Service() {
         @Deprecated("Deprecated in Java")
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             val bytes = characteristic.value ?: return
+            Log.d(TAG, "onCharacteristicChanged: char=${characteristic.uuid} len=${bytes.size}")
             handleIncomingPacket(characteristic.uuid.toString(), bytes)
         }
     }
@@ -264,8 +392,15 @@ class RawBeatBleService : Service() {
         } else null
 
         if (sample != null) {
+            Log.d(
+                TAG,
+                "RX 0x28 ($short) crc=${frame.crcValid} hrBpm=${sample.bpm} rrIntervals=${sample.rrIntervalsMs} status=[0x%02X,0x%02X]"
+                    .format(sample.statusByte22, sample.statusByte23)
+            )
             if (sessionId > 0) db?.insertRealtimeSample(sessionId, sample)
             hrvCalc.ingest(System.currentTimeMillis(), sample.rrIntervalsMs)
+        } else {
+            Log.d(TAG, "RX $typeHex ($short) len=${bytes.size} crc=${frame.crcValid}")
         }
         val hrv = hrvCalc.compute()
 
@@ -296,10 +431,15 @@ class RawBeatBleService : Service() {
             ) ?: -1L
         }
         val frame = FrameCodec.buildToggleRealtimeHrCommand(cmdSeq++, enable)
+        Log.d(TAG, "Queueing TOGGLE_REALTIME_HR enable=$enable to ${ch.uuid}: ${FrameCodec.formatHex(frame)}")
         enqueueGatt {
             ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             ch.value = frame
-            g.writeCharacteristic(ch)
+            Log.d(TAG, "Writing TOGGLE_REALTIME_HR enable=$enable: ${FrameCodec.formatHex(frame)}")
+            if (!g.writeCharacteristic(ch)) {
+                Log.d(TAG, "writeCharacteristic returned false for TOGGLE_REALTIME_HR enable=$enable")
+                completeGattOp()
+            }
         }
         if (!enable && sessionId > 0) {
             db?.endSession(sessionId, Instant.now().toString(), BleStateBus.state.value.batteryPct)
@@ -322,6 +462,7 @@ class RawBeatBleService : Service() {
     }
 
     private fun disconnectAndStop() {
+        cancelScanTimeout()
         if (BleStateBus.state.value.recording) sendToggleHr(false)
         gatt?.disconnect()
         gatt?.close()
