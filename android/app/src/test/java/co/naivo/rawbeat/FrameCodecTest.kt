@@ -44,4 +44,31 @@ class FrameCodecTest {
         assertNotNull(metrics)
         assertEquals(20.0, metrics!!.rmssdMs, 0.01)
     }
+
+    @Test
+    fun decodeRealCaptured0x2fHistoricalFrame() {
+        val raw = FrameCodec.parseHex(
+            "AA 64 00 A1 2F 18 05 8C 19 CE 01 40 DD 35 6B 08 " +
+                "5A 04 18 9A 01 53 00 00 00 00 00 00 00 00 00 00 " +
+                "61 E8 09 B7 F9 D6 D9 3F 3D 42 A5 3E 0A 8F 45 BF " +
+                "48 31 FC 3E 00 80 AC C6 3D 42 A5 3E 0A 8F 45 BF " +
+                "48 31 FC 3E F8 01 2C 02 FA 01 24 02 85 01 F0 08 " +
+                "01 0C 02 0C 01 00 00 00 00 09 00 80 33 00 00 00 " +
+                "00 00 00 00 D5 1A 86 52"
+        )
+        val validated = FrameCodec.validateFrame(raw)
+        assertTrue(validated.crcValid)
+        val hist = FrameCodec.decodeHistoricalData(validated, "2027-01-01T00:00:00Z")
+        assertNotNull(hist)
+        assertEquals(1798692160L, hist!!.deviceTimestampUtc)
+        assertEquals(83, hist.hrBpm)
+    }
+
+    @Test
+    fun setClockAndHistoricalAckFramesHaveValidCrc() {
+        val setClock = FrameCodec.buildSetClockCommand(seq = 3, epochSeconds = 1798693632L)
+        assertTrue(FrameCodec.validateFrame(setClock).crcValid)
+        val ack = FrameCodec.buildHistoricalDataResultCommand(seq = 4, trimPointer = 0x123456L)
+        assertTrue(FrameCodec.validateFrame(ack).crcValid)
+    }
 }

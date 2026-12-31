@@ -10,6 +10,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <!-- Smart Alarm & Persistence -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+
     <!-- Legacy fallback for Android 8-11 -->
     <uses-permission
         android:name="android.permission.BLUETOOTH"
@@ -47,6 +54,24 @@
             android:name=".ble.RawBeatBleService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <receiver
+            android:name=".alarm.SmartAlarmReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="co.naivo.rawbeat.ACTION_ALARM_FIRE" />
+                <action android:name="co.naivo.rawbeat.ACTION_ALARM_DISMISS" />
+                <action android:name="co.naivo.rawbeat.ACTION_ALARM_SNOOZE" />
+            </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".alarm.AlarmBootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name="androidx.core.content.FileProvider"

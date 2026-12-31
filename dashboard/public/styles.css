@@ -20,6 +20,50 @@
   --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
 }
 
+[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f4f7fb;
+  --surface: rgba(255, 255, 255, 0.9);
+  --surface-2: rgba(241, 245, 249, 0.96);
+  --surface-3: rgba(226, 232, 240, 0.98);
+  --border: rgba(15, 23, 42, 0.1);
+  --border-top: rgba(15, 23, 42, 0.14);
+  --border-bottom: rgba(15, 23, 42, 0.08);
+  --border-strong: rgba(15, 23, 42, 0.2);
+  --text: #0f172a;
+  --muted: #475569;
+  --recovery-high: #059669;
+  --recovery-mid: #d97706;
+  --recovery-low: #e11d48;
+  --strain: #2563eb;
+  --sleep: #6d28d9;
+  --cyan: #0284c7;
+}
+[data-theme="light"] #pulseWebglCanvas,
+[data-theme="light"] .film-grain {
+  opacity: 0.06;
+}
+[data-theme="light"] .sidebar,
+[data-theme="light"] .topbar {
+  background: rgba(255, 255, 255, 0.88);
+  border-color: rgba(15, 23, 42, 0.1);
+}
+[data-theme="light"] .card {
+  box-shadow: 0 6px 20px rgba(15, 23, 42, 0.06);
+  border-left-color: rgba(15, 23, 42, 0.1);
+}
+[data-theme="light"] .ring-recovery { background: linear-gradient(165deg, rgba(16, 185, 129, 0.1), #ffffff 62%); }
+[data-theme="light"] .ring-strain { background: linear-gradient(165deg, rgba(37, 99, 235, 0.1), #ffffff 62%); }
+[data-theme="light"] .ring-sleep { background: linear-gradient(165deg, rgba(109, 40, 217, 0.1), #ffffff 62%); }
+[data-theme="light"] .ring-track { stroke: rgba(15, 23, 42, 0.1); }
+[data-theme="light"] .nav-item:hover { background: rgba(15, 23, 42, 0.05); }
+[data-theme="light"] .empty-overlay { background: rgba(248, 250, 252, 0.88); color: #475569; }
+[data-theme="light"] .chart-tooltip { background: rgba(255, 255, 255, 0.96); color: #0f172a; }
+[data-theme="light"] .btn-ghost { color: #0f172a; border-color: rgba(15, 23, 42, 0.18); }
+[data-theme="light"] .btn-secondary { background: #e2e8f0; color: #0f172a; border-color: #cbd5e1; }
+[data-theme="light"] .status-chip { background: #f8fafc; color: #0f172a; }
+[data-theme="light"] .card-sub code { color: #334155; }
+
 #pulseWebglCanvas {
   position: fixed;
   inset: 0;

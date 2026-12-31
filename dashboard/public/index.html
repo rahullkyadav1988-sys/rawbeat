@@ -77,8 +77,8 @@
       </nav>
 
       <div class="sidebar-footer">
-        <div class="footer-note">Local-First Biometric Telemetry</div>
-        <div class="footer-sub">Built by Rahull Yadav (Naivo)</div>
+        <div class="footer-note">RawBeat v1.2</div>
+        <div class="footer-sub">Local-First Biometric Telemetry</div>
         <div class="footer-sub" id="sidebarProfileName">Athlete &bull; Max HR 181</div>
       </div>
     </aside>
@@ -98,8 +98,10 @@
             </svg>
             <span id="chipStrapText">WHOOP 4.0 Ready</span>
           </div>
+          <div class="status-chip mono" id="chipSync">0x2F Sync: 0</div>
           <div class="status-chip mono" id="chipBattery">Battery --%</div>
           <div class="status-chip mono" id="chipCrc">CRC --%</div>
+          <button class="btn-ghost" id="themeToggleBtn" type="button" title="Toggle Dark / Light Mode">Light Mode</button>
           <a class="btn-ghost" href="/api/report?days=7" target="_blank" rel="noopener">Print Report</a>
         </div>
       </header>
@@ -229,6 +231,43 @@
               <div class="monitor-item"><span>CRC Integrity</span><strong id="hmCrc">--</strong><small id="hmCrcSub">0/0 pkts</small></div>
             </div>
           </article>
+
+          <div class="home-mid-grid">
+            <article class="card">
+              <div class="card-head">
+                <div>
+                  <h2>Stress Gauge (0&ndash;3)</h2>
+                  <p class="card-sub">HR &amp; artifact-filtered HRV deviation</p>
+                </div>
+                <span class="badge badge-cyan" id="homeStressBadge">0.0 / 3.0</span>
+              </div>
+              <div class="cal-track" style="height:14px;margin:8px 0 8px"><div class="cal-fill" id="homeStressFill" style="width:0%;background:linear-gradient(90deg,#10d97d,#f5a623,#ff3b5c)"></div></div>
+              <div style="display:flex;justify-content:space-between;font-size:11px;font-family:var(--font-mono);color:var(--muted);margin-bottom:4px">
+                <span>0.0</span><span id="homeStressStatus">Restorative</span><span>3.0</span>
+              </div>
+              <div class="card-sub" id="homeStressNote">Calm / Baseline &bull; awaiting overnight baseline.</div>
+            </article>
+
+            <article class="card">
+              <div class="card-head">
+                <div>
+                  <h2>1-Tap Habit Journal</h2>
+                  <p class="card-sub">Quick log for today &bull; saved locally</p>
+                </div>
+                <span class="save-feedback" id="quickJournalFeedback"></span>
+              </div>
+              <div class="filter-chips" id="quickHabitChips">
+                <button type="button" class="filter-chip" data-habit="caffeine">Caffeine</button>
+                <button type="button" class="filter-chip" data-habit="hydrated">Hydrated</button>
+                <button type="button" class="filter-chip" data-habit="workout">Workout</button>
+                <button type="button" class="filter-chip" data-habit="alcohol">Alcohol</button>
+                <button type="button" class="filter-chip" data-habit="cold_plunge">Cold Plunge</button>
+                <button type="button" class="filter-chip" data-habit="sauna">Sauna</button>
+                <button type="button" class="filter-chip" data-habit="reading">Reading</button>
+                <button type="button" class="filter-chip" data-habit="stressed">Stressed</button>
+              </div>
+            </article>
+          </div>
         </section>
 
         <!-- 2. SLEEP STUDIO -->
@@ -259,23 +298,44 @@
             <article class="card">
               <div class="card-head">
                 <div>
-                  <h2>Sleep Architecture &amp; Hypnogram</h2>
-                  <p class="card-sub">Efficiency &bull; Consistency &bull; Stages</p>
+                  <h2>Sleep Architecture &amp; Planner</h2>
+                  <p class="card-sub">Total Sleep &bull; Efficiency &bull; Restorative % &bull; Latency</p>
                 </div>
+                <button type="button" class="btn-secondary" id="wakeChimeBtn">Test Wake Chime</button>
               </div>
               <div class="sleep-mini-grid">
                 <div class="diag-stat"><span>Efficiency</span><strong id="sleepTabEff">--</strong></div>
-                <div class="diag-stat"><span>Consistency</span><strong id="sleepTabCons">--</strong></div>
+                <div class="diag-stat"><span>Restorative</span><strong id="sleepTabRestorative">--</strong></div>
+                <div class="diag-stat"><span>Time in Bed</span><strong id="sleepTabTib">--</strong></div>
+                <div class="diag-stat"><span>Wakes / Latency</span><strong id="sleepTabWakeLat">--</strong></div>
+                <div class="diag-stat"><span>Bedtime Goal</span><strong id="sleepPlanBed">--</strong></div>
+                <div class="diag-stat"><span>Target Wake</span><strong id="sleepPlanWake">--</strong></div>
               </div>
-              <div class="sleep-empty-panel">
-                <h3>Overnight Detection Ready</h3>
-                <p id="sleepEmptyReason">No overnight data yet. Auto-detection activates at &ge;3 continuous hours of low-HR recording (or import a WHOOP CSV in Data &amp; Device).</p>
-                <div class="stage-legend">
-                  <span class="stage-pill st-awake">Awake</span>
-                  <span class="stage-pill st-light">Light</span>
-                  <span class="stage-pill st-sws">SWS</span>
-                  <span class="stage-pill st-rem">REM</span>
-                </div>
+              <div class="zone-stacked-bar" id="sleepStageBar" style="height:18px;margin-bottom:8px"></div>
+              <div class="stage-legend" id="sleepStageLegend">
+                <span class="stage-pill st-awake">Awake <strong id="stAwakeMin">0h 0m (0%)</strong></span>
+                <span class="stage-pill st-light">Light <strong id="stLightMin">0h 0m (0%)</strong></span>
+                <span class="stage-pill st-sws">Deep/SWS <strong id="stDeepMin">0h 0m (0%)</strong></span>
+                <span class="stage-pill st-rem">REM <strong id="stRemMin">0h 0m (0%)</strong></span>
+              </div>
+              <p class="card-sub" id="sleepEmptyReason" style="margin-top:10px">Sync 0x2F overnight data or enable Demo / Preview Sleep Night in Data &amp; Device.</p>
+            </article>
+          </div>
+
+          <div class="two-col">
+            <article class="card">
+              <div class="card-head"><div><h2>4-Stage Sleep Hypnogram</h2><p class="card-sub">Awake &bull; REM &bull; Light &bull; Deep SWS</p></div></div>
+              <div class="chart-wrap">
+                <canvas id="sleepHypnogramChart"></canvas>
+                <div class="empty-overlay" id="sleepHypnogramEmpty">No sleep epochs available yet.</div>
+              </div>
+            </article>
+
+            <article class="card">
+              <div class="card-head"><div><h2>Overnight HR &amp; HRV Overlay</h2><p class="card-sub">BPM (cyan) vs rMSSD ms (emerald)</p></div></div>
+              <div class="chart-wrap">
+                <canvas id="sleepHrHrvChart"></canvas>
+                <div class="empty-overlay" id="sleepHrHrvEmpty">No overnight HR/HRV epochs available yet.</div>
               </div>
             </article>
           </div>
@@ -476,19 +536,48 @@
             </article>
 
             <article class="card">
-              <div class="card-head"><div><h2>Import / Export &amp; Reports</h2><p class="card-sub">Seed historical baselines from WHOOP CSV</p></div></div>
+              <div class="card-head"><div><h2>Import / Export &amp; Android Merge</h2><p class="card-sub">Merge Android <code>rawbeat_pulse.sqlite</code> or WHOOP CSV locally</p></div></div>
+              <div class="field-group">
+                <label for="androidSqliteInput">Merge Android SQLite (<code>rawbeat_pulse.sqlite</code>)</label>
+                <input type="file" id="androidSqliteInput" accept=".sqlite,.db,application/x-sqlite3" />
+              </div>
+              <div class="form-actions wrap" style="margin-bottom:14px">
+                <button type="button" class="btn-primary" id="importSqliteBtn">Merge Android SQLite</button>
+                <a class="btn-secondary" href="/api/v12/export-sqlite">Export App SQLite</a>
+                <a class="btn-secondary" href="/api/v12/export-csv">Export v1.2 CSV</a>
+              </div>
+              <div class="save-feedback" id="sqliteImportFeedback" style="margin-bottom:12px"></div>
               <div class="field-group">
                 <label for="csvFileInput">Import WHOOP / Daily Metrics CSV</label>
                 <input type="file" id="csvFileInput" accept=".csv,text/csv" />
               </div>
               <div class="form-actions wrap">
-                <button type="button" class="btn-primary" id="importCsvBtn">Upload &amp; Import CSV</button>
+                <button type="button" class="btn-secondary" id="importCsvBtn">Upload &amp; Import CSV</button>
                 <a class="btn-secondary" href="/api/export/csv?days=30">Export 30D CSV</a>
                 <a class="btn-secondary" href="/api/report?days=7" target="_blank" rel="noopener">Printable PDF Report</a>
               </div>
               <div class="save-feedback" id="importFeedback" style="margin-top:10px"></div>
             </article>
           </div>
+
+          <article class="card">
+            <div class="card-head">
+              <div>
+                <h2>0x2F Historical Sync Status &amp; RTC Diagnostics</h2>
+                <p class="card-sub">Updated atomically by RawBeatCore after SQLite commit</p>
+              </div>
+              <label style="display:flex;align-items:center;gap:8px;font-size:12px;cursor:pointer">
+                <input type="checkbox" id="previewSleepToggle" />
+                <span>Demo / Preview Sleep Night</span>
+              </label>
+            </div>
+            <div id="syncDiagBody" class="diag-stats">
+              <div class="diag-stat"><span>Sync State</span><strong id="diagSyncState">Idle</strong></div>
+              <div class="diag-stat"><span>Historical Rows</span><strong id="diagSyncCount">0</strong></div>
+              <div class="diag-stat"><span>RTC Status</span><strong id="diagRtcStatus">UNKNOWN</strong></div>
+              <div class="diag-stat"><span>Last Sync Log</span><strong id="diagSyncLog">--</strong></div>
+            </div>
+          </article>
 
           <article class="card">
             <div class="card-head">

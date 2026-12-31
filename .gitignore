@@ -5,6 +5,7 @@ captures/
 
 # Build artifacts & local tooling
 dist/
+dist/media/*.mp4
 *.dmg
 *.apk
 .system_generated/

@@ -109,6 +109,109 @@ final class PulseDatabase {
             is_valid_for_hrv INTEGER NOT NULL,
             FOREIGN KEY (hr_sample_id) REFERENCES hr_samples(id)
         );
+
+        -- RawBeat v1.2 mirrored schema tables
+        CREATE TABLE IF NOT EXISTS historical_samples (
+            timestamp_ms INTEGER PRIMARY KEY,
+            device_timestamp_utc INTEGER NOT NULL,
+            seq INTEGER NOT NULL,
+            hr_bpm INTEGER NOT NULL,
+            rr_json TEXT NOT NULL,
+            skin_temp_raw INTEGER NOT NULL,
+            skin_temp_delta_c REAL NOT NULL,
+            accel_x REAL NOT NULL,
+            accel_y REAL NOT NULL,
+            accel_z REAL NOT NULL,
+            gravity_mag REAL NOT NULL,
+            synced_at_utc TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sleep_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            start_ms INTEGER UNIQUE NOT NULL,
+            end_ms INTEGER NOT NULL,
+            time_in_bed_min INTEGER NOT NULL,
+            total_sleep_min INTEGER NOT NULL,
+            efficiency_pct REAL NOT NULL,
+            restorative_pct REAL NOT NULL,
+            latency_min INTEGER NOT NULL,
+            wake_events INTEGER NOT NULL,
+            performance_pct REAL NOT NULL,
+            debt_min INTEGER NOT NULL,
+            consistency_pct REAL NOT NULL,
+            awake_min INTEGER NOT NULL,
+            light_min INTEGER NOT NULL,
+            deep_min INTEGER NOT NULL,
+            rem_min INTEGER NOT NULL,
+            overnight_rhr INTEGER NOT NULL,
+            lowest_hr INTEGER NOT NULL,
+            avg_hrv_ms REAL NOT NULL,
+            resp_rate_brpm REAL NOT NULL,
+            skin_temp_delta_c REAL NOT NULL,
+            is_nap INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS sleep_epochs (
+            session_id INTEGER NOT NULL,
+            epoch_ts_ms INTEGER NOT NULL,
+            stage TEXT NOT NULL,
+            hr_bpm INTEGER NOT NULL,
+            hrv_ms REAL NOT NULL,
+            motion_score REAL NOT NULL,
+            PRIMARY KEY (session_id, epoch_ts_ms),
+            FOREIGN KEY (session_id) REFERENCES sleep_sessions(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS daily_metrics (
+            date_iso TEXT PRIMARY KEY,
+            recovery_pct INTEGER NOT NULL,
+            strain_score REAL NOT NULL,
+            est_kcal INTEGER NOT NULL,
+            avg_hrv_ms REAL NOT NULL,
+            rhr_bpm INTEGER NOT NULL,
+            resp_rate_brpm REAL NOT NULL,
+            skin_temp_delta_c REAL NOT NULL,
+            stress_avg REAL NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS smart_alarms (
+            id INTEGER PRIMARY KEY,
+            mode TEXT NOT NULL,
+            hour INTEGER NOT NULL,
+            minute INTEGER NOT NULL,
+            goal_pct INTEGER NOT NULL,
+            wake_window_min INTEGER NOT NULL,
+            bypass_silent INTEGER NOT NULL,
+            enabled INTEGER NOT NULL,
+            updated_at_utc TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS user_profile (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            age INTEGER NOT NULL,
+            weight_kg REAL NOT NULL,
+            sex TEXT NOT NULL,
+            resting_hr INTEGER NOT NULL,
+            max_hr INTEGER NOT NULL,
+            sleep_need_min INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS journal_entries (
+            entry_date TEXT PRIMARY KEY,
+            habits_json TEXT NOT NULL DEFAULT '[]',
+            notes TEXT NOT NULL DEFAULT '',
+            updated_at_utc TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS sync_status (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            is_syncing INTEGER NOT NULL DEFAULT 0,
+            synced_count INTEGER NOT NULL DEFAULT 0,
+            last_sync_epoch INTEGER NOT NULL DEFAULT 0,
+            rtc_status TEXT NOT NULL DEFAULT 'UNKNOWN',
+            last_log TEXT NOT NULL DEFAULT '',
+            updated_at_utc TEXT NOT NULL
+        );
         """
         try execute(schemaSQL)
     }
@@ -290,5 +393,101 @@ final class PulseDatabase {
         }
 
         return sampleId
+    }
+
+    /// Atomically commits a batch of decoded `0x2F` historical samples into SQLite.
+    /// Returns the number of newly inserted (non-duplicate) rows.
+    /// Throws if the transaction fails so the caller MUST NOT send `0x17` trim ACK on failure.
+    func insertHistoricalBatch(_ samples: [HistoricalSample]) throws -> Int {
+        guard let db = db, !samples.isEmpty else { return 0 }
+        try execute("BEGIN IMMEDIATE TRANSACTION;")
+        var inserted = 0
+        do {
+            let sql = """
+            INSERT OR IGNORE INTO historical_samples (
+                timestamp_ms, device_timestamp_utc, seq, hr_bpm, rr_json,
+                skin_temp_raw, skin_temp_delta_c, accel_x, accel_y, accel_z,
+                gravity_mag, synced_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                throw NSError(domain: "PulseDatabase", code: 1001, userInfo: [NSLocalizedDescriptionKey: lastErrorMessage()])
+            }
+            defer { sqlite3_finalize(stmt) }
+
+            for s in samples {
+                sqlite3_reset(stmt)
+                sqlite3_clear_bindings(stmt)
+                let rrJson = "[" + s.rrIntervalsMs.map { String($0) }.joined(separator: ",") + "]"
+                sqlite3_bind_int64(stmt, 1, s.timestampMs)
+                sqlite3_bind_int64(stmt, 2, Int64(s.deviceTimestampUTC))
+                sqlite3_bind_int(stmt, 3, Int32(s.seq))
+                sqlite3_bind_int(stmt, 4, Int32(s.hrBpm))
+                sqlite3_bind_text(stmt, 5, rrJson, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(stmt, 6, Int32(s.skinTempRaw))
+                sqlite3_bind_double(stmt, 7, s.skinTempDeltaC)
+                sqlite3_bind_double(stmt, 8, Double(s.accelX))
+                sqlite3_bind_double(stmt, 9, Double(s.accelY))
+                sqlite3_bind_double(stmt, 10, Double(s.accelZ))
+                sqlite3_bind_double(stmt, 11, Double(s.gravityMag))
+                sqlite3_bind_text(stmt, 12, s.syncedAtUTC, -1, SQLITE_TRANSIENT)
+
+                let rc = sqlite3_step(stmt)
+                if rc != SQLITE_DONE {
+                    throw NSError(domain: "PulseDatabase", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: lastErrorMessage()])
+                }
+                if sqlite3_changes(db) > 0 {
+                    inserted += 1
+                }
+            }
+            try execute("COMMIT;")
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
+        return inserted
+    }
+
+    func updateSyncStatus(
+        isSyncing: Bool,
+        syncedCount: Int,
+        lastSyncEpoch: Int64,
+        rtcStatus: String,
+        lastLog: String,
+        updatedAtUTC: String
+    ) {
+        guard let db = db else { return }
+        let sql = """
+        INSERT INTO sync_status (id, is_syncing, synced_count, last_sync_epoch, rtc_status, last_log, updated_at_utc)
+        VALUES (1, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            is_syncing = excluded.is_syncing,
+            synced_count = excluded.synced_count,
+            last_sync_epoch = excluded.last_sync_epoch,
+            rtc_status = excluded.rtc_status,
+            last_log = excluded.last_log,
+            updated_at_utc = excluded.updated_at_utc;
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int(stmt, 1, isSyncing ? 1 : 0)
+        sqlite3_bind_int(stmt, 2, Int32(syncedCount))
+        sqlite3_bind_int64(stmt, 3, lastSyncEpoch)
+        sqlite3_bind_text(stmt, 4, rtcStatus, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 5, lastLog, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 6, updatedAtUTC, -1, SQLITE_TRANSIENT)
+        sqlite3_step(stmt)
+    }
+
+    func countHistoricalSamples() -> Int {
+        guard let db = db else { return 0 }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM historical_samples;", -1, &stmt, nil) == SQLITE_OK else {
+            return 0
+        }
+        defer { sqlite3_finalize(stmt) }
+        return sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int(stmt, 0)) : 0
     }
 }

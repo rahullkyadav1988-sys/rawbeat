@@ -28,8 +28,8 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import co.naivo.rawbeat.analytics.HrvCalculator
 import co.naivo.rawbeat.data.PulseDatabase
+import co.naivo.rawbeat.sleep.SleepStagingEngine
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import java.time.Instant
 import java.util.ArrayDeque
 import java.util.UUID
@@ -58,6 +58,13 @@ data class TelemetryState(
     val totalPackets: Int = 0,
     val recentBpms: List<Int> = emptyList(),
     val recentPackets: List<RawPacketItem> = emptyList(),
+    val isSyncing: Boolean = false,
+    val syncedCount: Int = 0,
+    val lastSyncEpoch: Long? = null,
+    val rtcEpoch: Long? = null,
+    val rtcStatus: String = "Awaiting RTC",
+    val syncLog: List<String> = emptyList(),
+    val stressScore: Double = 0.9,
 )
 
 object BleStateBus {
@@ -72,6 +79,7 @@ class RawBeatBleService : Service() {
         const val ACTION_RECORD_ON = "co.naivo.rawbeat.ACTION_RECORD_ON"
         const val ACTION_RECORD_OFF = "co.naivo.rawbeat.ACTION_RECORD_OFF"
         const val ACTION_HISTORY_SYNC = "co.naivo.rawbeat.ACTION_HISTORY_SYNC"
+        const val ACTION_TEST_BUZZ = "co.naivo.rawbeat.ACTION_TEST_BUZZ"
         const val ACTION_DISCONNECT = "co.naivo.rawbeat.ACTION_DISCONNECT"
 
         val PROPRIETARY_SERVICE: UUID = UUID.fromString("61080001-8D6D-82B8-614A-1C8CB0F8DCC6")
@@ -102,6 +110,11 @@ class RawBeatBleService : Service() {
     private var cmdSeq = 1
     private var scanTimeoutRunnable: Runnable? = null
     private val hrvCalc = HrvCalculator()
+    private val pendingHistoryBatch = ArrayList<HistoricalSample>()
+    private var rtcCheckedThisConn = false
+    private var rtcSyncedThisConn = false
+    private var lastHistoryBatchTrimPtr: Long? = null
+    private var historyBatchesDrained = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -118,6 +131,7 @@ class RawBeatBleService : Service() {
             ACTION_RECORD_ON -> sendToggleHr(true)
             ACTION_RECORD_OFF -> sendToggleHr(false)
             ACTION_HISTORY_SYNC -> sendSafeHistorySync()
+            ACTION_TEST_BUZZ -> sendExperimentalBuzz()
             ACTION_DISCONNECT -> disconnectAndStop()
         }
         return START_STICKY
@@ -261,6 +275,11 @@ class RawBeatBleService : Service() {
                 cancelScanTimeout()
                 prefs().edit().putString(KEY_LAST_MAC, g.device.address).apply()
                 hrvCalc.reset()
+                rtcCheckedThisConn = false
+                rtcSyncedThisConn = false
+                pendingHistoryBatch.clear()
+                lastHistoryBatchTrimPtr = null
+                historyBatchesDrained = 0
                 gattBusy = false
                 gattQueue.clear()
                 updateState { it.copy(status = "Connected • Negotiating MTU...", connected = true) }
@@ -392,13 +411,39 @@ class RawBeatBleService : Service() {
         } else null
 
         if (sample != null) {
+            // Ensure continuous SQLite storage even if user did not manually toggle Record
+            if (sessionId <= 0) {
+                sessionId = db?.createSession(
+                    nowIso,
+                    BleStateBus.state.value.deviceName,
+                    BleStateBus.state.value.batteryPct,
+                    "android_auto_live",
+                ) ?: -1L
+            }
             Log.d(
                 TAG,
                 "RX 0x28 ($short) crc=${frame.crcValid} hrBpm=${sample.bpm} rrIntervals=${sample.rrIntervalsMs} status=[0x%02X,0x%02X]"
                     .format(sample.statusByte22, sample.statusByte23)
             )
             if (sessionId > 0) db?.insertRealtimeSample(sessionId, sample)
+            checkRtcGuard(sample.deviceTimestampUtc, "0x28")
             hrvCalc.ingest(System.currentTimeMillis(), sample.rrIntervalsMs)
+        } else if (frame.packetType == FrameCodec.TYPE_HISTORICAL) {
+            val hist = FrameCodec.decodeHistoricalData(frame, nowIso)
+            if (hist != null) {
+                checkRtcGuard(hist.deviceTimestampUtc, "0x2F")
+                pendingHistoryBatch.add(hist)
+                if (pendingHistoryBatch.size >= 40) {
+                    flushHistoryBatchSafely()
+                }
+                Log.d(TAG, "RX 0x2F ($short) seq=${hist.seq} ts=${hist.deviceTimestampUtc} hr=${hist.hrBpm} g=${"%.2f".format(hist.gravityMag)}")
+            }
+        } else if (frame.packetType == FrameCodec.TYPE_METADATA) {
+            val meta = FrameCodec.decodeMetadata(frame)
+            if (meta != null) {
+                meta.deviceTimestampUtc?.let { checkRtcGuard(it, "0x31") }
+                handleMetadataFrame(meta)
+            }
         } else {
             Log.d(TAG, "RX $typeHex ($short) len=${bytes.size} crc=${frame.crcValid}")
         }
@@ -417,6 +462,119 @@ class RawBeatBleService : Service() {
                 recentPackets = (listOf(pkt) + cur.recentPackets).take(40),
             )
         }
+    }
+
+    private fun checkRtcGuard(deviceEpoch: Long, source: String) {
+        if (deviceEpoch <= 0L) return
+        val valid = deviceEpoch >= FrameCodec.MIN_VALID_RTC_EPOCH
+        if (!rtcCheckedThisConn) {
+            rtcCheckedThisConn = true
+            Log.d(TAG, "RTC check ($source): deviceEpoch=$deviceEpoch valid=$valid")
+        }
+        updateState {
+            it.copy(
+                rtcEpoch = deviceEpoch,
+                rtcStatus = if (valid) "RTC Valid ($deviceEpoch)" else "RTC Stale (<2020) • Syncing Clock",
+            )
+        }
+        if (!valid && !rtcSyncedThisConn) {
+            rtcSyncedThisConn = true
+            val g = gatt ?: return
+            val ch = cmdChar ?: return
+            val nowSec = System.currentTimeMillis() / 1000L
+            val frame = FrameCodec.buildSetClockCommand(cmdSeq++, nowSec)
+            appendSyncLog("RTC < 1577836800 detected ($deviceEpoch). Sending SET_CLOCK (0x0A) -> $nowSec")
+            enqueueGatt {
+                ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                ch.value = frame
+                if (!g.writeCharacteristic(ch)) completeGattOp()
+            }
+        }
+    }
+
+    private fun flushHistoryBatchSafely(): Boolean {
+        if (pendingHistoryBatch.isEmpty()) return true
+        val copy = ArrayList(pendingHistoryBatch)
+        return try {
+            val inserted = db?.insertHistoricalBatch(copy) ?: 0
+            pendingHistoryBatch.clear()
+            val total = db?.getHistoricalCount() ?: 0
+            appendSyncLog("Committed 0x2F batch: +$inserted new (${copy.size} decoded, $total total)")
+            updateState {
+                it.copy(
+                    syncedCount = it.syncedCount + inserted,
+                    lastSyncEpoch = System.currentTimeMillis() / 1000L,
+                )
+            }
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "SQLite commit FAILED; refusing to send 0x17 trim ACK!", e)
+            appendSyncLog("ERROR: SQLite commit failed (${e.message}) — 0x17 trim skipped safely")
+            false
+        }
+    }
+
+    private fun handleMetadataFrame(meta: MetadataFrame) {
+        Log.d(TAG, "RX 0x31 subtype=0x%02X kind=${meta.kind} ts=${meta.deviceTimestampUtc} trim=${meta.trimPointer}".format(meta.subtype))
+        when (meta.kind) {
+            MetadataKind.HISTORY_END -> {
+                val committed = flushHistoryBatchSafely()
+                val trimPtr = meta.trimPointer
+                if (committed && trimPtr != null && trimPtr > 0L && trimPtr != lastHistoryBatchTrimPtr && BleStateBus.state.value.isSyncing) {
+                    lastHistoryBatchTrimPtr = trimPtr
+                    historyBatchesDrained++
+                    val g = gatt ?: return
+                    val ch = cmdChar ?: return
+                    val ackFrame = FrameCodec.buildHistoricalDataResultCommand(cmdSeq++, trimPtr)
+                    appendSyncLog("Batch #$historyBatchesDrained committed -> sending 0x17 ACK (trim=$trimPtr)")
+                    enqueueGatt {
+                        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        ch.value = ackFrame
+                        if (!g.writeCharacteristic(ch)) completeGattOp()
+                    }
+                    // Request next batch after trim ACK
+                    val nextReq = FrameCodec.buildSendHistoricalDataZeroTrim(cmdSeq++)
+                    enqueueGatt {
+                        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                        ch.value = nextReq
+                        if (!g.writeCharacteristic(ch)) completeGattOp()
+                    }
+                }
+            }
+            MetadataKind.HISTORY_COMPLETE -> {
+                flushHistoryBatchSafely()
+                runSleepStagingAfterSync()
+                appendSyncLog("HISTORY_COMPLETE reached after $historyBatchesDrained batch(es).")
+                updateState {
+                    it.copy(
+                        isSyncing = false,
+                        lastSyncEpoch = System.currentTimeMillis() / 1000L,
+                        status = "Sync Complete (${it.syncedCount} rows)",
+                    )
+                }
+            }
+            else -> Unit
+        }
+    }
+
+    private fun runSleepStagingAfterSync() {
+        val database = db ?: return
+        try {
+            val sinceMs = System.currentTimeMillis() - 7L * 86_400_000L
+            val pts = database.getRecentCombinedSamples(sinceMs)
+            val profile = database.loadUserProfile()
+            val sessions = SleepStagingEngine.detectAndStageSessions(pts, profile)
+            sessions.forEach { database.upsertSleepSession(it) }
+            appendSyncLog("SleepStagingEngine processed ${pts.size} points -> ${sessions.size} sleep episode(s).")
+        } catch (e: Exception) {
+            Log.w(TAG, "Sleep staging post-sync failed: ${e.message}")
+        }
+    }
+
+    private fun appendSyncLog(msg: String) {
+        val ts = Instant.now().toString().substring(11, 19)
+        Log.d(TAG, "SYNC: $msg")
+        updateState { cur -> cur.copy(syncLog = (listOf("[$ts] $msg") + cur.syncLog).take(30)) }
     }
 
     private fun sendToggleHr(enable: Boolean) {
@@ -451,14 +609,38 @@ class RawBeatBleService : Service() {
     private fun sendSafeHistorySync() {
         val g = gatt ?: return
         val ch = cmdChar ?: return
-        // Strictly zero-trim 0x16 request; NEVER sends 0x17.
+        pendingHistoryBatch.clear()
+        lastHistoryBatchTrimPtr = null
+        historyBatchesDrained = 0
         val frame = FrameCodec.buildSendHistoricalDataZeroTrim(cmdSeq++)
+        appendSyncLog("Starting multi-batch 0x2F drain -> SEND_HISTORICAL_DATA (0x16)")
+        updateState { it.copy(isSyncing = true, status = "Syncing 0x2F history...") }
         enqueueGatt {
             ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
             ch.value = frame
-            g.writeCharacteristic(ch)
+            if (!g.writeCharacteristic(ch)) {
+                appendSyncLog("ERROR: writeCharacteristic returned false for 0x16")
+                completeGattOp()
+            }
         }
-        updateState { it.copy(status = "Safe 0x16 history sync requested (zero trim)") }
+        // Check RTC if strap hasn't reported one yet after short delay
+        mainHandler.postDelayed({
+            if (!rtcCheckedThisConn && BleStateBus.state.value.connected) {
+                checkRtcGuard(0L, "sync_init")
+            }
+        }, 2500L)
+    }
+
+    private fun sendExperimentalBuzz() {
+        val g = gatt ?: return
+        val ch = cmdChar ?: return
+        val frame = FrameCodec.buildExperimentalBuzzCommand(cmdSeq++)
+        appendSyncLog("Sent experimental buzz test (0x4F) via gattQueue")
+        enqueueGatt {
+            ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            ch.value = frame
+            if (!g.writeCharacteristic(ch)) completeGattOp()
+        }
     }
 
     private fun disconnectAndStop() {

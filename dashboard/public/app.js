@@ -492,13 +492,269 @@
     });
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${view}`));
     if (view === "strain") { refreshSessions(); drawChart(el("strainLiveChart"), el("strainChartEmpty"), el("strainTooltip"), state.liveSamples, { unit: " bpm" }); }
+    else if (view === "sleep") { refreshV12(); }
     else if (view === "breathe") { refreshBreathe(); }
-    else if (view === "trends") { refreshTrends(); }
+    else if (view === "trends") { refreshTrends(); refreshV12(); }
     else if (view === "journal") { refreshJournal(state.journalLoadedDate); }
-    else if (view === "device") { refreshProfile(); refreshHistoryProbe(); refreshRaw(); }
+    else if (view === "device") { refreshProfile(); refreshHistoryProbe(); refreshRaw(); refreshV12(); }
+  }
+
+  function applyTheme(theme) {
+    const t = theme === "light" ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", t);
+    try { localStorage.setItem("rawbeat-theme", t); } catch (_) {}
+    const btn = el("themeToggleBtn");
+    if (btn) btn.textContent = t === "light" ? "Dark Mode" : "Light Mode";
+  }
+
+  function playWakeChime() {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      const ctx = new AC();
+      const notes = [523.25, 659.25, 783.99];
+      notes.forEach((freq, i) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        const start = ctx.currentTime + i * 0.22;
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(0.14, start + 0.04);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.7);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 0.72);
+      });
+      if ("Notification" in window && Notification.permission === "default") {
+        Notification.requestPermission().catch(() => {});
+      }
+    } catch (_) {}
+  }
+
+  function drawHypnogram(canvas, emptyEl, epochs) {
+    if (!canvas) return;
+    if (!epochs || epochs.length === 0) {
+      if (emptyEl) emptyEl.classList.add("visible");
+      const ctx = canvas.getContext("2d");
+      if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+    if (emptyEl) emptyEl.classList.remove("visible");
+    const rect = canvas.parentElement.getBoundingClientRect();
+    const w = Math.max(rect.width, 200), h = Math.max(rect.height, 160), dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr); ctx.clearRect(0, 0, w, h);
+
+    const levels = { AWAKE: 0, REM: 1, LIGHT: 2, DEEP_SWS: 3 };
+    const colors = { AWAKE: "#f97316", REM: "#a78bfa", LIGHT: "#38bdf8", DEEP_SWS: "#2563eb" };
+    const labels = ["Awake", "REM", "Light", "Deep"];
+    const pad = { top: 18, right: 16, bottom: 24, left: 50 };
+    const pw = w - pad.left - pad.right, ph = h - pad.top - pad.bottom;
+    const isLight = document.documentElement.getAttribute("data-theme") === "light";
+
+    ctx.font = "11px ui-monospace, Menlo, monospace";
+    ctx.fillStyle = isLight ? "#475569" : "#8b9ab0";
+    ctx.strokeStyle = isLight ? "rgba(15,23,42,0.08)" : "rgba(255,255,255,0.07)";
+    ctx.textAlign = "right"; ctx.textBaseline = "middle";
+    for (let i = 0; i < 4; i++) {
+      const y = pad.top + (i / 3) * ph;
+      ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(w - pad.right, y); ctx.stroke();
+      ctx.fillText(labels[i], pad.left - 8, y);
+    }
+
+    const barW = Math.max(2, pw / epochs.length);
+    epochs.forEach((ep, i) => {
+      const lv = levels[ep.stage] ?? 2;
+      const y = pad.top + (lv / 3) * ph;
+      const x = pad.left + (i / epochs.length) * pw;
+      ctx.fillStyle = colors[ep.stage] || "#38bdf8";
+      ctx.fillRect(x, y - 6, Math.ceil(barW), 12);
+    });
+  }
+
+  function drawSleepOverlay(canvas, emptyEl, epochs) {
+    if (!canvas) return;
+    if (!epochs || epochs.length === 0) {
+      if (emptyEl) emptyEl.classList.add("visible");
+      const ctx = canvas.getContext("2d");
+      if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+      return;
+    }
+    if (emptyEl) emptyEl.classList.remove("visible");
+    const rect = canvas.parentElement.getBoundingClientRect();
+    const w = Math.max(rect.width, 200), h = Math.max(rect.height, 160), dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext("2d");
+    ctx.scale(dpr, dpr); ctx.clearRect(0, 0, w, h);
+
+    const pad = { top: 18, right: 16, bottom: 24, left: 40 };
+    const pw = w - pad.left - pad.right, ph = h - pad.top - pad.bottom;
+    const hrs = epochs.map((e) => e.hr_bpm || 0).filter((v) => v > 0);
+    const hrvs = epochs.map((e) => e.hrv_ms || 0).filter((v) => v > 0);
+    if (!hrs.length) return;
+    const minH = Math.min(...hrs) - 4, maxH = Math.max(...hrs) + 4;
+    const xF = (i) => epochs.length === 1 ? pad.left + pw / 2 : pad.left + (i / (epochs.length - 1)) * pw;
+    const yH = (v) => pad.top + ((maxH - v) / Math.max(1, maxH - minH)) * ph;
+
+    ctx.strokeStyle = "#00e5ff"; ctx.lineWidth = 2; ctx.beginPath();
+    epochs.forEach((e, i) => { const x = xF(i), y = yH(e.hr_bpm || minH); i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); });
+    ctx.stroke();
+
+    if (hrvs.length) {
+      const minV = Math.min(...hrvs) - 5, maxV = Math.max(...hrvs) + 5;
+      const yV = (v) => pad.top + ((maxV - v) / Math.max(1, maxV - minV)) * ph;
+      ctx.strokeStyle = "#10d97d"; ctx.lineWidth = 2; ctx.beginPath();
+      epochs.forEach((e, i) => { const x = xF(i), y = yV(e.hrv_ms || minV); i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y); });
+      ctx.stroke();
+    }
+  }
+
+  async function refreshV12() {
+    try {
+      const previewOn = Boolean(el("previewSleepToggle")?.checked);
+      const url = previewOn ? "/api/v12/overview?preview_sleep=1" : "/api/v12/overview";
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return;
+      const d = await res.json();
+      const ss = d.sync_status || {};
+      const chip = el("chipSync");
+      if (chip) {
+        chip.textContent = ss.is_syncing
+          ? `0x2F Syncing: ${ss.synced_count}`
+          : `0x2F Sync: ${d.historical_samples_count || ss.synced_count || 0}`;
+      }
+      if (el("diagSyncState")) el("diagSyncState").textContent = ss.is_syncing ? "Syncing..." : "Idle";
+      if (el("diagSyncCount")) el("diagSyncCount").textContent = String(d.historical_samples_count ?? ss.synced_count ?? 0);
+      if (el("diagRtcStatus")) el("diagRtcStatus").textContent = ss.rtc_status || "UNKNOWN";
+      if (el("diagSyncLog")) el("diagSyncLog").textContent = ss.last_log || "--";
+
+      // Stress gauge on Home
+      const latestDaily = (d.daily_metrics && d.daily_metrics[0]) || null;
+      if (latestDaily && typeof latestDaily.stress_avg === "number") {
+        const st = Math.max(0, Math.min(3, latestDaily.stress_avg));
+        const label = st < 1.0 ? "Restorative" : st < 2.0 ? "Moderate" : "High";
+        if (el("homeStressBadge")) el("homeStressBadge").textContent = `${st.toFixed(1)} / 3.0`;
+        if (el("homeStressFill")) el("homeStressFill").style.width = `${(st / 3) * 100}%`;
+        if (el("homeStressStatus")) el("homeStressStatus").textContent = label;
+        if (el("homeStressNote")) {
+          el("homeStressNote").textContent = `${label} · ${latestDaily.date_iso} · Est ${latestDaily.est_kcal || 0} kcal`;
+        }
+      }
+
+      // Sleep Planner & 4-stage Sleep Studio
+      const plan = d.sleep_planner || {};
+      if (el("sleepPlanBed")) el("sleepPlanBed").textContent = plan.recommended_bedtime || "--";
+      if (el("sleepPlanWake")) el("sleepPlanWake").textContent = plan.target_wake_time || "--";
+
+      const fmtHm = (m) => `${Math.floor((m || 0) / 60)}h ${Math.round((m || 0) % 60)}m`;
+      const sleep = (d.sleep_sessions && d.sleep_sessions[0]) || null;
+      if (sleep) {
+        const total = Math.max(1, (sleep.awake_min || 0) + (sleep.light_min || 0) + (sleep.deep_min || 0) + (sleep.rem_min || 0));
+        if (el("sleepTabBadge")) el("sleepTabBadge").textContent = sleep.is_preview ? "Preview Night" : (sleep.is_nap ? "Nap" : "Overnight");
+        if (el("sleepTabValue")) el("sleepTabValue").textContent = `${Math.round(sleep.performance_pct || 0)}%`;
+        setRing("ringSleepTab", (sleep.performance_pct || 0) / 100);
+        if (el("sleepTabActual")) el("sleepTabActual").textContent = fmtHm(sleep.total_sleep_min);
+        if (el("sleepTabDebt")) el("sleepTabDebt").textContent = fmtHm(sleep.debt_min);
+        if (el("sleepTabEff")) el("sleepTabEff").textContent = `${(sleep.efficiency_pct || 0).toFixed(1)}%`;
+        if (el("sleepTabRestorative")) el("sleepTabRestorative").textContent = `${(sleep.restorative_pct || 0).toFixed(1)}%`;
+        if (el("sleepTabTib")) el("sleepTabTib").textContent = fmtHm(sleep.time_in_bed_min);
+        if (el("sleepTabWakeLat")) el("sleepTabWakeLat").textContent = `${sleep.wake_events ?? 0} wakes / ${sleep.latency_min ?? 0}m`;
+        if (el("stAwakeMin")) el("stAwakeMin").textContent = `${fmtHm(sleep.awake_min)} (${Math.round(((sleep.awake_min || 0) / total) * 100)}%)`;
+        if (el("stLightMin")) el("stLightMin").textContent = `${fmtHm(sleep.light_min)} (${Math.round(((sleep.light_min || 0) / total) * 100)}%)`;
+        if (el("stDeepMin")) el("stDeepMin").textContent = `${fmtHm(sleep.deep_min)} (${Math.round(((sleep.deep_min || 0) / total) * 100)}%)`;
+        if (el("stRemMin")) el("stRemMin").textContent = `${fmtHm(sleep.rem_min)} (${Math.round(((sleep.rem_min || 0) / total) * 100)}%)`;
+        if (el("sleepStageBar")) {
+          el("sleepStageBar").innerHTML = [
+            ["#f97316", sleep.awake_min || 0],
+            ["#38bdf8", sleep.light_min || 0],
+            ["#2563eb", sleep.deep_min || 0],
+            ["#a78bfa", sleep.rem_min || 0],
+          ].map(([c, m]) => `<div class="zone-seg" style="width:${(m / total) * 100}%;background:${c}"></div>`).join("");
+        }
+        if (el("sleepEmptyReason")) {
+          const prefix = sleep.is_preview ? "PREVIEW DATA · " : "";
+          el("sleepEmptyReason").textContent = `${prefix}Lowest HR: ${sleep.lowest_hr || "--"} bpm · Avg HRV: ${sleep.avg_hrv_ms || "--"} ms · Resp: ${sleep.resp_rate_brpm || "--"} br/min`;
+        }
+      }
+      if (state.activeView === "sleep") {
+        drawHypnogram(el("sleepHypnogramChart"), el("sleepHypnogramEmpty"), d.latest_sleep_epochs || []);
+        drawSleepOverlay(el("sleepHrHrvChart"), el("sleepHrHrvEmpty"), d.latest_sleep_epochs || []);
+      }
+
+      // Highlight today's quick habit chips
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const todayEntry = (d.journal_entries || []).find((j) => j.entry_date === todayIso);
+      const activeSet = new Set(todayEntry ? JSON.parse(todayEntry.habits_json || "[]") : []);
+      document.querySelectorAll("#quickHabitChips .filter-chip").forEach((btn) => {
+        btn.classList.toggle("active", activeSet.has(btn.dataset.habit));
+      });
+    } catch (_) {}
   }
 
   function wire() {
+    const qp = new URLSearchParams(window.location.search);
+    let savedTheme = qp.get("theme") || "dark";
+    if (!qp.get("theme")) {
+      try { savedTheme = localStorage.getItem("rawbeat-theme") || "dark"; } catch (_) {}
+    }
+    applyTheme(savedTheme);
+    if (qp.get("preview_sleep") === "1" && el("previewSleepToggle")) {
+      el("previewSleepToggle").checked = true;
+    }
+    if (qp.get("view")) {
+      setTimeout(() => switchView(qp.get("view")), 50);
+    }
+    if (el("themeToggleBtn")) {
+      el("themeToggleBtn").addEventListener("click", () => {
+        const cur = document.documentElement.getAttribute("data-theme") || "dark";
+        applyTheme(cur === "dark" ? "light" : "dark");
+        if (state.activeView === "sleep") refreshV12();
+      });
+    }
+    if (el("wakeChimeBtn")) {
+      el("wakeChimeBtn").addEventListener("click", playWakeChime);
+    }
+    if (el("previewSleepToggle")) {
+      el("previewSleepToggle").addEventListener("change", () => refreshV12());
+    }
+    document.querySelectorAll("#quickHabitChips .filter-chip").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.classList.toggle("active");
+        const tags = Array.from(document.querySelectorAll("#quickHabitChips .filter-chip.active")).map((b) => b.dataset.habit);
+        const todayIso = new Date().toISOString().slice(0, 10);
+        const r = await fetch("/api/v12/journal", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ date: todayIso, tags, note: "" }),
+        });
+        if (r.ok && el("quickJournalFeedback")) {
+          el("quickJournalFeedback").textContent = "Saved!";
+          setTimeout(() => { el("quickJournalFeedback").textContent = ""; }, 1800);
+        }
+      });
+    });
+    if (el("importSqliteBtn")) {
+      el("importSqliteBtn").addEventListener("click", async () => {
+        const file = el("androidSqliteInput")?.files?.[0];
+        if (!file) { if (el("sqliteImportFeedback")) el("sqliteImportFeedback").textContent = "Choose a .sqlite file first."; return; }
+        const buf = await file.arrayBuffer();
+        const r = await fetch("/api/v12/import-android-sqlite", {
+          method: "POST",
+          headers: { "Content-Type": "application/x-sqlite3" },
+          body: buf,
+        });
+        const d = await r.json().catch(() => ({}));
+        if (el("sqliteImportFeedback")) {
+          el("sqliteImportFeedback").textContent = r.ok
+            ? `Merged: ${d.imported?.historical_samples || 0} samples, ${d.imported?.sleep_sessions || 0} sleeps, ${d.imported?.journal_entries || 0} journal.`
+            : (d.error || "Import failed");
+        }
+        if (r.ok) { refreshV12(); poll(); }
+      });
+    }
     document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
     document.querySelectorAll(".info-btn").forEach((b) => b.addEventListener("click", () => {
       const f = FORMULAS[b.dataset.formula]; if (!f) return;
@@ -574,6 +830,7 @@
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       renderToday(await res.json());
       await refreshLive();
+      await refreshV12();
     } catch (err) {
       console.error("Poll error:", err);
     }

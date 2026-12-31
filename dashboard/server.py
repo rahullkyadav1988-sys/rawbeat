@@ -16,6 +16,7 @@ import mimetypes
 import os
 import sqlite3
 import sys
+import tempfile
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
@@ -31,6 +32,7 @@ if str(DASHBOARD_DIR) not in sys.path:
 import analytics  # noqa: E402
 import demo_seed  # noqa: E402
 import inspect_history_capture  # noqa: E402
+import sleep_metrics  # noqa: E402
 
 HOST = "127.0.0.1"
 PORT = int(os.environ.get("RAWBEAT_PORT", os.environ.get("NAIVO_PULSE_PORT", "8765")))
@@ -170,6 +172,111 @@ def open_app_db() -> sqlite3.Connection:
             sleep_minutes REAL,
             respiratory_rate REAL,
             imported_at_utc TEXT NOT NULL
+        );
+        """
+    )
+
+    # RawBeat v1.2 mirrored telemetry & sleep suite tables
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS historical_samples (
+            timestamp_ms INTEGER PRIMARY KEY,
+            device_timestamp_utc INTEGER NOT NULL,
+            seq INTEGER NOT NULL,
+            hr_bpm INTEGER NOT NULL,
+            rr_json TEXT NOT NULL,
+            skin_temp_raw INTEGER NOT NULL,
+            skin_temp_delta_c REAL NOT NULL,
+            accel_x REAL NOT NULL,
+            accel_y REAL NOT NULL,
+            accel_z REAL NOT NULL,
+            gravity_mag REAL NOT NULL,
+            synced_at_utc TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sleep_sessions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            start_ms INTEGER UNIQUE NOT NULL,
+            end_ms INTEGER NOT NULL,
+            time_in_bed_min INTEGER NOT NULL,
+            total_sleep_min INTEGER NOT NULL,
+            efficiency_pct REAL NOT NULL,
+            restorative_pct REAL NOT NULL,
+            latency_min INTEGER NOT NULL,
+            wake_events INTEGER NOT NULL,
+            performance_pct REAL NOT NULL,
+            debt_min INTEGER NOT NULL,
+            consistency_pct REAL NOT NULL,
+            awake_min INTEGER NOT NULL,
+            light_min INTEGER NOT NULL,
+            deep_min INTEGER NOT NULL,
+            rem_min INTEGER NOT NULL,
+            overnight_rhr INTEGER NOT NULL,
+            lowest_hr INTEGER NOT NULL,
+            avg_hrv_ms REAL NOT NULL,
+            resp_rate_brpm REAL NOT NULL,
+            skin_temp_delta_c REAL NOT NULL,
+            is_nap INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sleep_epochs (
+            session_id INTEGER NOT NULL,
+            epoch_ts_ms INTEGER NOT NULL,
+            stage TEXT NOT NULL,
+            hr_bpm INTEGER NOT NULL,
+            hrv_ms REAL NOT NULL,
+            motion_score REAL NOT NULL,
+            PRIMARY KEY (session_id, epoch_ts_ms),
+            FOREIGN KEY (session_id) REFERENCES sleep_sessions(id) ON DELETE CASCADE
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS daily_metrics (
+            date_iso TEXT PRIMARY KEY,
+            recovery_pct INTEGER NOT NULL,
+            strain_score REAL NOT NULL,
+            est_kcal INTEGER NOT NULL,
+            avg_hrv_ms REAL NOT NULL,
+            rhr_bpm INTEGER NOT NULL,
+            resp_rate_brpm REAL NOT NULL,
+            skin_temp_delta_c REAL NOT NULL,
+            stress_avg REAL NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS smart_alarms (
+            id INTEGER PRIMARY KEY,
+            mode TEXT NOT NULL,
+            hour INTEGER NOT NULL,
+            minute INTEGER NOT NULL,
+            goal_pct INTEGER NOT NULL,
+            wake_window_min INTEGER NOT NULL,
+            bypass_silent INTEGER NOT NULL,
+            enabled INTEGER NOT NULL,
+            updated_at_utc TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_profile (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            age INTEGER NOT NULL,
+            weight_kg REAL NOT NULL,
+            sex TEXT NOT NULL,
+            resting_hr INTEGER NOT NULL,
+            max_hr INTEGER NOT NULL,
+            sleep_need_min INTEGER NOT NULL
         );
         """
     )
@@ -975,6 +1082,307 @@ def fetch_history_probe() -> dict[str, Any]:
     }
 
 
+def fetch_v12_overview(preview_sleep: bool = False) -> dict[str, Any]:
+    profile = fetch_profile()
+    merged_hist: dict[int, dict[str, Any]] = {}
+    sync_status = {
+        "is_syncing": False,
+        "synced_count": 0,
+        "last_sync_epoch": 0,
+        "rtc_status": "UNKNOWN",
+        "last_log": "No 0x2F sync logged yet",
+        "updated_at_utc": None,
+    }
+
+    # 1. Read historical_samples, hr_samples fallback & sync_status from raw BLE DB (read-only if exists)
+    if DB_PATH.exists():
+        try:
+            with open_readonly_db() as rconn:
+                tables = {
+                    str(r[0])
+                    for r in rconn.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
+                }
+                if "historical_samples" in tables:
+                    for r in rconn.execute("SELECT * FROM historical_samples ORDER BY timestamp_ms ASC;").fetchall():
+                        d = dict(r)
+                        merged_hist[int(d["timestamp_ms"])] = d
+                if "hr_samples" in tables:
+                    for r in rconn.execute("SELECT device_timestamp_utc, sub_second_tick, bpm, rr_count FROM hr_samples ORDER BY id DESC LIMIT 12000;").fetchall():
+                        ts_sec = int(r["device_timestamp_utc"] or 0)
+                        if ts_sec <= 0:
+                            continue
+                        ts_ms = ts_sec * 1000 + int(r["sub_second_tick"] or 0)
+                        if ts_ms not in merged_hist:
+                            merged_hist[ts_ms] = {
+                                "timestamp_ms": ts_ms,
+                                "device_timestamp_utc": ts_sec,
+                                "seq": int(r["sub_second_tick"] or 0),
+                                "hr_bpm": int(r["bpm"] or 0),
+                                "rr_json": "[]",
+                                "skin_temp_raw": 0,
+                                "skin_temp_delta_c": 0.0,
+                                "accel_x": 0.0,
+                                "accel_y": 0.0,
+                                "accel_z": 0.0,
+                                "gravity_mag": 0.0,
+                            }
+                if "sync_status" in tables:
+                    row = rconn.execute("SELECT * FROM sync_status WHERE id = 1;").fetchone()
+                    if row is not None:
+                        sync_status = {
+                            "is_syncing": bool(row["is_syncing"]),
+                            "synced_count": int(row["synced_count"]),
+                            "last_sync_epoch": int(row["last_sync_epoch"]),
+                            "rtc_status": str(row["rtc_status"]),
+                            "last_log": str(row["last_log"]),
+                            "updated_at_utc": row["updated_at_utc"],
+                        }
+        except sqlite3.Error:
+            pass
+
+    # 2. Merge historical_samples & read persisted v1.2 tables from app DB
+    with open_app_db() as conn:
+        for r in conn.execute("SELECT * FROM historical_samples ORDER BY timestamp_ms ASC;").fetchall():
+            d = dict(r)
+            merged_hist[int(d["timestamp_ms"])] = d
+        db_sleeps = [dict(r) for r in conn.execute("SELECT * FROM sleep_sessions ORDER BY start_ms DESC LIMIT 14;").fetchall()]
+        db_epochs_map: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        if db_sleeps:
+            sids = [int(s["id"]) for s in db_sleeps]
+            ph = ",".join("?" for _ in sids)
+            for er in conn.execute(
+                f"SELECT * FROM sleep_epochs WHERE session_id IN ({ph}) ORDER BY epoch_ts_ms ASC;",
+                sids,
+            ).fetchall():
+                db_epochs_map[int(er["session_id"])].append(dict(er))
+        db_daily = [dict(r) for r in conn.execute("SELECT * FROM daily_metrics ORDER BY date_iso DESC LIMIT 30;").fetchall()]
+        alarms = [dict(r) for r in conn.execute("SELECT * FROM smart_alarms ORDER BY id ASC;").fetchall()]
+        journal = [dict(r) for r in conn.execute("SELECT * FROM journal_entries ORDER BY entry_date DESC LIMIT 30;").fetchall()]
+
+    hist_list = [merged_hist[k] for k in sorted(merged_hist.keys())]
+    computed = sleep_metrics.analyze_historical_samples(hist_list, profile=profile)
+
+    # Prefer imported/persisted sleep_sessions if present, else computed from merged samples
+    sleeps = db_sleeps if db_sleeps else computed["sleep_sessions"]
+    epochs_by_session = dict(db_epochs_map) if db_sleeps else computed["sleep_epochs_by_session"]
+    if preview_sleep:
+        demo_sess, demo_eps = sleep_metrics.build_demo_sleep_preview()
+        sleeps = [demo_sess]
+        epochs_by_session = {int(demo_sess["id"]): demo_eps}
+    daily = db_daily if db_daily else list(reversed(computed["daily_metrics"]))
+    latest_sleep = sleeps[0] if sleeps else None
+    latest_epochs = epochs_by_session.get(int(latest_sleep["id"]), []) if latest_sleep else []
+
+    if sync_status["synced_count"] == 0 and len(hist_list) > 0:
+        sync_status["synced_count"] = len(hist_list)
+
+    return {
+        "version": "1.2.0",
+        "preview_sleep": preview_sleep,
+        "historical_samples_count": len(hist_list),
+        "sync_status": sync_status,
+        "baselines_7d": computed["baselines_7d"],
+        "sleep_planner": computed["sleep_planner"],
+        "sleep_sessions": sleeps,
+        "latest_sleep_epochs": latest_epochs,
+        "daily_metrics": daily,
+        "smart_alarms": alarms,
+        "journal_entries": journal,
+    }
+
+
+def import_android_sqlite_bytes(raw_bytes: bytes) -> dict[str, Any]:
+    if len(raw_bytes) < 100 or not raw_bytes.startswith(b"SQLite format 3\x00"):
+        raise ValueError("Uploaded file is not a valid SQLite 3 database.")
+
+    counts = {
+        "historical_samples": 0,
+        "sleep_sessions": 0,
+        "sleep_epochs": 0,
+        "daily_metrics": 0,
+        "journal_entries": 0,
+    }
+
+    with tempfile.NamedTemporaryFile(suffix=".sqlite", delete=True) as tmp:
+        tmp.write(raw_bytes)
+        tmp.flush()
+
+        src_uri = f"file:{quote(tmp.name)}?mode=ro"
+        with sqlite3.connect(src_uri, uri=True, timeout=3.0) as src:
+            src.row_factory = sqlite3.Row
+            src_tables = {
+                str(r[0])
+                for r in src.execute("SELECT name FROM sqlite_master WHERE type='table';").fetchall()
+            }
+
+            with open_app_db() as dst:
+                if "historical_samples" in src_tables:
+                    src_cols = _table_columns(src, "historical_samples")
+                    for r in src.execute("SELECT * FROM historical_samples;").fetchall():
+                        d = dict(r)
+                        ts_ms = int(d.get("timestamp_ms") or d.get("timestampMs") or 0)
+                        if ts_ms <= 0:
+                            continue
+                        cur = dst.execute(
+                            """
+                            INSERT OR IGNORE INTO historical_samples (
+                                timestamp_ms, device_timestamp_utc, seq, hr_bpm, rr_json,
+                                skin_temp_raw, skin_temp_delta_c, accel_x, accel_y, accel_z,
+                                gravity_mag, synced_at_utc
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                            """,
+                            (
+                                ts_ms,
+                                int(d.get("device_timestamp_utc") or (ts_ms // 1000)),
+                                int(d.get("seq") or 0),
+                                int(d.get("hr_bpm") or d.get("bpm") or 0),
+                                str(d.get("rr_json") or "[]"),
+                                int(d.get("skin_temp_raw") or 0),
+                                float(d.get("skin_temp_delta_c") or 0.0),
+                                float(d.get("accel_x") or 0.0),
+                                float(d.get("accel_y") or 0.0),
+                                float(d.get("accel_z") or 0.0),
+                                float(d.get("gravity_mag") or 0.0),
+                                str(d.get("synced_at_utc") or utc_now_iso()) if "synced_at_utc" in src_cols else utc_now_iso(),
+                            ),
+                        )
+                        counts["historical_samples"] += cur.rowcount
+
+                session_id_map: dict[int, int] = {}
+                if "sleep_sessions" in src_tables:
+                    for r in src.execute("SELECT * FROM sleep_sessions;").fetchall():
+                        d = dict(r)
+                        start_ms = int(d.get("start_ms") or 0)
+                        if start_ms <= 0:
+                            continue
+                        old_id = int(d["id"]) if "id" in d else -1
+                        dst.execute(
+                            """
+                            INSERT OR IGNORE INTO sleep_sessions (
+                                start_ms, end_ms, time_in_bed_min, total_sleep_min,
+                                efficiency_pct, restorative_pct, latency_min, wake_events,
+                                performance_pct, debt_min, consistency_pct,
+                                awake_min, light_min, deep_min, rem_min,
+                                overnight_rhr, lowest_hr, avg_hrv_ms, resp_rate_brpm,
+                                skin_temp_delta_c, is_nap
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                            """,
+                            (
+                                start_ms,
+                                int(d.get("end_ms") or start_ms),
+                                int(d.get("time_in_bed_min") or 0),
+                                int(d.get("total_sleep_min") or 0),
+                                float(d.get("efficiency_pct") or 0.0),
+                                float(d.get("restorative_pct") or 0.0),
+                                int(d.get("latency_min") or 0),
+                                int(d.get("wake_events") or 0),
+                                float(d.get("performance_pct") or 0.0),
+                                int(d.get("debt_min") or 0),
+                                float(d.get("consistency_pct") or 0.0),
+                                int(d.get("awake_min") or 0),
+                                int(d.get("light_min") or 0),
+                                int(d.get("deep_min") or 0),
+                                int(d.get("rem_min") or 0),
+                                int(d.get("overnight_rhr") or 0),
+                                int(d.get("lowest_hr") or 0),
+                                float(d.get("avg_hrv_ms") or 0.0),
+                                float(d.get("resp_rate_brpm") or 0.0),
+                                float(d.get("skin_temp_delta_c") or 0.0),
+                                int(d.get("is_nap") or 0),
+                            ),
+                        )
+                        mapped = dst.execute("SELECT id FROM sleep_sessions WHERE start_ms = ?;", (start_ms,)).fetchone()
+                        if mapped:
+                            session_id_map[old_id] = int(mapped[0])
+                            counts["sleep_sessions"] += 1
+
+                if "sleep_epochs" in src_tables and session_id_map:
+                    for r in src.execute("SELECT * FROM sleep_epochs;").fetchall():
+                        d = dict(r)
+                        old_sid = int(d.get("session_id") or -1)
+                        new_sid = session_id_map.get(old_sid)
+                        if not new_sid:
+                            continue
+                        cur = dst.execute(
+                            """
+                            INSERT OR IGNORE INTO sleep_epochs (session_id, epoch_ts_ms, stage, hr_bpm, hrv_ms, motion_score)
+                            VALUES (?, ?, ?, ?, ?, ?);
+                            """,
+                            (
+                                new_sid,
+                                int(d.get("epoch_ts_ms") or 0),
+                                str(d.get("stage") or "LIGHT"),
+                                int(d.get("hr_bpm") or 0),
+                                float(d.get("hrv_ms") or 0.0),
+                                float(d.get("motion_score") or 0.0),
+                            ),
+                        )
+                        counts["sleep_epochs"] += cur.rowcount
+
+                if "daily_metrics" in src_tables:
+                    for r in src.execute("SELECT * FROM daily_metrics;").fetchall():
+                        d = dict(r)
+                        date_iso = str(d.get("date_iso") or "").strip()
+                        if not date_iso:
+                            continue
+                        cur = dst.execute(
+                            """
+                            INSERT OR REPLACE INTO daily_metrics (
+                                date_iso, recovery_pct, strain_score, est_kcal,
+                                avg_hrv_ms, rhr_bpm, resp_rate_brpm, skin_temp_delta_c, stress_avg
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                            """,
+                            (
+                                date_iso,
+                                int(d.get("recovery_pct") or 0),
+                                float(d.get("strain_score") or 0.0),
+                                int(d.get("est_kcal") or 0),
+                                float(d.get("avg_hrv_ms") or 0.0),
+                                int(d.get("rhr_bpm") or 0),
+                                float(d.get("resp_rate_brpm") or 0.0),
+                                float(d.get("skin_temp_delta_c") or 0.0),
+                                float(d.get("stress_avg") or 0.0),
+                            ),
+                        )
+                        counts["daily_metrics"] += cur.rowcount
+
+                if "journal_entries" in src_tables:
+                    for r in src.execute("SELECT * FROM journal_entries;").fetchall():
+                        d = dict(r)
+                        entry_date = str(d.get("entry_date") or d.get("date") or "").strip()
+                        if not entry_date:
+                            continue
+                        habits = d.get("habits_json") or d.get("tags_json") or "[]"
+                        notes = d.get("notes") or d.get("note") or ""
+                        updated = d.get("updated_at_utc") or utc_now_iso()
+                        cur = dst.execute(
+                            """
+                            INSERT OR REPLACE INTO journal_entries (entry_date, habits_json, notes, updated_at_utc)
+                            VALUES (?, ?, ?, ?);
+                            """,
+                            (entry_date, str(habits), str(notes), str(updated)),
+                        )
+                        counts["journal_entries"] += cur.rowcount
+
+                dst.commit()
+
+    return {"ok": True, "imported": counts}
+
+
+def do_export_v12_csv() -> str:
+    ov = fetch_v12_overview()
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["date_iso", "recovery_pct", "strain_score", "est_kcal", "avg_hrv_ms", "rhr_bpm", "resp_rate_brpm", "skin_temp_delta_c", "stress_avg"])
+    for d in ov["daily_metrics"]:
+        writer.writerow([
+            d.get("date_iso"), d.get("recovery_pct"), d.get("strain_score"),
+            d.get("est_kcal"), d.get("avg_hrv_ms"), d.get("rhr_bpm"),
+            d.get("resp_rate_brpm"), d.get("skin_temp_delta_c"), d.get("stress_avg"),
+        ])
+    return buf.getvalue()
+
+
 def build_export_csv(days: int) -> str:
     trends = fetch_trends(days)
     buf = io.StringIO()
@@ -1099,11 +1507,15 @@ class PulseHandler(SimpleHTTPRequestHandler):
             if path == "/api/profile":
                 self.send_json(save_profile(self.read_json_body()))
                 return
-            if path == "/api/journal":
+            if path == "/api/journal" or path == "/api/v12/journal":
                 self.send_json(save_journal(self.read_json_body()))
                 return
             if path == "/api/breathe":
                 self.send_json(save_breathe_session(self.read_json_body()))
+                return
+            if path == "/api/v12/import-android-sqlite":
+                raw = self.read_raw_body(50_000_000)
+                self.send_json(import_android_sqlite_bytes(raw))
                 return
             if path == "/api/import/csv":
                 ctype = (self.headers.get("Content-Type") or "").lower()
@@ -1161,6 +1573,29 @@ class PulseHandler(SimpleHTTPRequestHandler):
                     return
                 if path == "/api/overview":
                     self.send_json(fetch_overview())
+                    return
+                if path == "/api/v12/overview":
+                    preview = qs.get("preview_sleep", ["0"])[0] in ("1", "true", "yes")
+                    self.send_json(fetch_v12_overview(preview_sleep=preview))
+                    return
+                if path == "/api/v12/export-csv":
+                    self.send_text(
+                        do_export_v12_csv(),
+                        "text/csv; charset=utf-8",
+                        {"Content-Disposition": 'attachment; filename="rawbeat_v12_metrics.csv"'},
+                    )
+                    return
+                if path == "/api/v12/export-sqlite":
+                    if not APP_DB_PATH.exists():
+                        with open_app_db():
+                            pass
+                    data = APP_DB_PATH.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/x-sqlite3")
+                    self.send_header("Content-Disposition", 'attachment; filename="rawbeat_pulse_app.sqlite"')
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
                     return
                 if path == "/api/live":
                     since_raw = qs.get("since_id", [None])[0]

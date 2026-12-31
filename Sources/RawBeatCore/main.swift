@@ -164,6 +164,14 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var historyPacketTypeCounts: [String: Int] = [:]
     private var historyCRCValidCount = 0
     private var historyCRCInvalidCount = 0
+    private var historicalBatchBuffer: [HistoricalSample] = []
+    private var historicalSyncedCount = 0
+    private var historicalBatchCount = 0
+    private var lastSyncEpoch: Int64 = 0
+    private var rtcStatus: String = "UNKNOWN"
+    private var rtcCheckSent = false
+    private var historyDrainActive = false
+    private var historyPendingTrimPointer: UInt32?
 
     private var pulseDB: PulseDatabase?
     private var activeSessionId: Int64?
@@ -1087,17 +1095,110 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         }
 
         historyCmdAttemptCount += 1
-        // Strictly cmd=0x16 (SEND_HISTORICAL_DATA), params=[0x00]. NEVER send 0x17 (ACK/trim).
-        let payload: [UInt8] = [0x23, 0x01, 0x16, 0x00]
-        let frame = buildWhoopFrame(payload: payload)
+        historyDrainActive = true
+        let frame = FrameCodec.buildSendHistoricalDataCommand()
         let hex = FrameCodec.formatHex(frame.data)
         historyCmdFrameHex = hex
         let attemptLabel = historyCmdAttemptCount == 1 ? "attempt 1/2" : "retry attempt 2/2"
-        log(String(format: "[HISTORY] Prepared SEND_HISTORICAL_DATA frame (%@, len=%d, payloadLen=%d, lengthField=0x%04X, crc8=0x%02X, crc32=0x%08X):", attemptLabel, frame.data.count, payload.count, frame.length, frame.crc8, frame.crc32))
+        log(String(format: "[HISTORY] Prepared SEND_HISTORICAL_DATA frame (%@, len=%d, lengthField=0x%04X, crc8=0x%02X, crc32=0x%08X):", attemptLabel, frame.data.count, frame.length, frame.crc8, frame.crc32))
         log("[HISTORY] TX 0x16 -> [\(hex)]")
+        updateSyncState(isSyncing: true, logLine: "TX 0x16 SEND_HISTORICAL_DATA (\(attemptLabel))")
         pendingWriteLabel = "HISTORY"
         historyCmdWriteStatus = "PENDING_RESPONSE (\(attemptLabel))"
-        peripheral.writeValue(frame.data, for: cmdChar, type: .withResponse)
+        peripheral.writeValue(frame.data, for: cmdChar, type: cmdChar.properties.contains(.write) ? .withResponse : .withoutResponse)
+    }
+
+    private func sendSetClock(on peripheral: CBPeripheral, cmdChar: CBCharacteristic, reason: String) {
+        guard peripheral.state == .connected, !rtcCheckSent else { return }
+        rtcCheckSent = true
+        let nowEpoch = UInt32(max(0, Int64(Date().timeIntervalSince1970)))
+        let frame = FrameCodec.buildSetClockCommand(unixEpochSeconds: nowEpoch)
+        let hex = FrameCodec.formatHex(frame.data)
+        rtcStatus = "SYNCING (\(reason))"
+        log("[RTC] Strap clock invalid (\(reason)). Sending SET_CLOCK 0x0A -> epoch=\(nowEpoch) [\(hex)]")
+        updateSyncState(isSyncing: historyDrainActive, logLine: "TX 0x0A SET_CLOCK epoch=\(nowEpoch)")
+        pendingWriteLabel = "SET_CLOCK"
+        peripheral.writeValue(frame.data, for: cmdChar, type: cmdChar.properties.contains(.write) ? .withResponse : .withoutResponse)
+    }
+
+    private func sendHistoricalTrimAck(on peripheral: CBPeripheral, cmdChar: CBCharacteristic, trimPointer: UInt32) {
+        guard peripheral.state == .connected else { return }
+        let frame = FrameCodec.buildHistoricalDataResultCommand(trimPointer: trimPointer)
+        let hex = FrameCodec.formatHex(frame.data)
+        log(String(format: "[HISTORY] Batch #%d committed. TX 0x17 HISTORICAL_DATA_RESULT trim=0x%08X -> [%@]", historicalBatchCount, trimPointer, hex))
+        updateSyncState(isSyncing: true, logLine: String(format: "TX 0x17 ACK trim=0x%08X (batch #%d)", trimPointer, historicalBatchCount))
+        pendingWriteLabel = "HISTORY_ACK"
+        peripheral.writeValue(frame.data, for: cmdChar, type: cmdChar.properties.contains(.write) ? .withResponse : .withoutResponse)
+    }
+
+    private func updateSyncState(isSyncing: Bool, logLine: String) {
+        let nowUTC = isoFormatter.string(from: Date())
+        pulseDB?.updateSyncStatus(
+            isSyncing: isSyncing,
+            syncedCount: historicalSyncedCount,
+            lastSyncEpoch: lastSyncEpoch,
+            rtcStatus: rtcStatus,
+            lastLog: logLine,
+            updatedAtUTC: nowUTC
+        )
+    }
+
+    private func flushHistoricalBatchAndHandleMetadata(on peripheral: CBPeripheral, meta: MetadataFrame) {
+        // RTC Guard: check strap timestamp validity
+        if meta.deviceTimestampUTC > 0 && meta.deviceTimestampUTC < FrameCodec.minValidRtcEpoch {
+            if let cmdChar = proprietaryCharacteristics[Self.proprietaryCmdToStrapUUID] {
+                sendSetClock(on: peripheral, cmdChar: cmdChar, reason: "deviceTs=\(meta.deviceTimestampUTC) < \(FrameCodec.minValidRtcEpoch)")
+            } else {
+                rtcStatus = "INVALID_NO_CMD_CHAR"
+            }
+        } else if meta.deviceTimestampUTC >= FrameCodec.minValidRtcEpoch && rtcStatus == "UNKNOWN" {
+            rtcStatus = "VALID"
+        }
+
+        // Only handle 0x31 history end/complete when draining 0x2F batches
+        guard meta.isHistoryEnd || meta.isHistoryComplete else { return }
+
+        // 1. Commit buffered 0x2F samples to SQLite FIRST before any 0x17 ACK!
+        if !historicalBatchBuffer.isEmpty {
+            guard let db = pulseDB else {
+                log("[HISTORY][ERROR] PulseDatabase unavailable; refusing to send 0x17 trim ACK.")
+                updateSyncState(isSyncing: false, logLine: "ERROR: DB unavailable; 0x17 ACK withheld")
+                return
+            }
+            let pending = historicalBatchBuffer
+            do {
+                let inserted = try db.insertHistoricalBatch(pending)
+                historicalBatchBuffer.removeAll(keepingCapacity: true)
+                historicalBatchCount += 1
+                historicalSyncedCount += inserted
+                lastSyncEpoch = Int64(Date().timeIntervalSince1970)
+                log("[HISTORY] SQLite committed batch #\(historicalBatchCount): +\(inserted) new / \(pending.count) decoded (total=\(historicalSyncedCount))")
+                updateSyncState(isSyncing: !meta.isHistoryComplete, logLine: "Committed batch #\(historicalBatchCount) (+\(inserted) rows)")
+            } catch {
+                log("[HISTORY][ERROR] SQLite commit FAILED (\(error.localizedDescription)); REFUSING to send 0x17 trim ACK to prevent data loss.")
+                updateSyncState(isSyncing: false, logLine: "ERROR: SQLite commit failed; ACK withheld")
+                return
+            }
+        }
+
+        // 2. If HISTORY_COMPLETE, conclude sync cleanly
+        if meta.isHistoryComplete {
+            historyDrainActive = false
+            historyPendingTrimPointer = nil
+            lastSyncEpoch = Int64(Date().timeIntervalSince1970)
+            log("[HISTORY] HISTORY_COMPLETE received. Total synced historical samples: \(historicalSyncedCount)")
+            updateSyncState(isSyncing: false, logLine: "HISTORY_COMPLETE (total=\(historicalSyncedCount))")
+            if mode == .historyTest {
+                unsubscribeProprietaryAndFinish(on: peripheral)
+            }
+            return
+        }
+
+        // 3. Otherwise send 0x17 trim ACK for this committed batch to advance to next batch
+        if meta.isHistoryEnd, meta.trimPointer > 0, let cmdChar = proprietaryCharacteristics[Self.proprietaryCmdToStrapUUID] {
+            historyPendingTrimPointer = meta.trimPointer
+            sendHistoricalTrimAck(on: peripheral, cmdChar: cmdChar, trimPointer: meta.trimPointer)
+        }
     }
 
     private func resetHistoryIdleTimer(on peripheral: CBPeripheral) {
@@ -1261,7 +1362,7 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
         if label == "HISTORY" {
             historyCmdWriteStatus = statusText
-            log("[HISTORY] Listening for buffered packets for up to \(Int(Self.historyCollectionDuration))s (or \(Int(Self.historyIdleStopDuration))s idle after first 0x2F/0x24)...")
+            log("[HISTORY] Listening for buffered 0x2F batches and 0x31 metadata (max \(Int(Self.historyCollectionDuration))s, idle \(Int(Self.historyIdleStopDuration))s)...")
             collectionTimer?.invalidate()
             collectionTimer = Timer.scheduledTimer(
                 withTimeInterval: Self.historyCollectionDuration,
@@ -1270,6 +1371,15 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 guard let self = self, self.state == .collectingProprietary else { return }
                 self.log("\n[HISTORY] Max listen window (\(Int(Self.historyCollectionDuration))s) complete.")
                 self.unsubscribeProprietaryAndFinish(on: peripheral)
+            }
+        } else if label == "SET_CLOCK" {
+            rtcStatus = "SET_OK"
+            log("[RTC] SET_CLOCK 0x0A acknowledged by strap.")
+            updateSyncState(isSyncing: historyDrainActive, logLine: "RTC SET_CLOCK 0x0A OK")
+        } else if label == "HISTORY_ACK" {
+            log("[HISTORY] 0x17 trim ACK confirmed. Requesting next 0x2F batch via 0x16...")
+            if let cmdChar = proprietaryCharacteristics[Self.proprietaryCmdToStrapUUID], historyDrainActive {
+                sendHistoryRequest(on: peripheral, cmdChar: cmdChar)
             }
         } else if label == "ON" {
             liveHROnWriteStatus = statusText
@@ -1606,8 +1716,24 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                 let typeKey = frame.packetType.map { String(format: "0x%02X", $0) } ?? "none"
                 historyPacketTypeCounts[typeKey, default: 0] += 1
 
-                if frame.packetType == 0x2F || frame.packetType == 0x24 {
+                if frame.packetType == FrameCodec.historicalDataPacketType {
                     historySawTriggerFrame = true
+                    if let sample = FrameCodec.decodeHistoricalData(frame: frame, receivedAtUTC: timestamp) {
+                        historicalBatchBuffer.append(sample)
+                    }
+                } else if frame.packetType == FrameCodec.commandResponsePacketType {
+                    historySawTriggerFrame = true
+                } else if frame.packetType == FrameCodec.metadataPacketType {
+                    if let meta = FrameCodec.decodeMetadata(frame: frame) {
+                        if pulseDB == nil {
+                            let db = PulseDatabase()
+                            if (try? db.open()) != nil {
+                                pulseDB = db
+                                historicalSyncedCount = db.countHistoricalSamples()
+                            }
+                        }
+                        flushHistoricalBatchAndHandleMetadata(on: peripheral, meta: meta)
+                    }
                 }
                 resetHistoryIdleTimer(on: peripheral)
 
@@ -1620,11 +1746,11 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                     hex: frame.rawHex
                 )
 
-                if historyPacketCount <= 10 || frame.packetType == 0x24 || !frame.crcValid {
+                if historyPacketCount <= 10 || frame.packetType == 0x24 || frame.packetType == 0x31 || !frame.crcValid {
                     let crcTag = frame.crcValid ? "OK" : "FAIL"
                     log("[\(timestamp)] [HIST #\(historyPacketCount) \(shortUUID)] len=\(data.count) type=\(typeKey) crc=\(crcTag) hex=[\(frame.rawHex)]")
                 } else if historyPacketCount % 50 == 0 {
-                    log("[\(timestamp)] [HIST PROGRESS] packets=\(historyPacketCount) crcValid=\(historyCRCValidCount) crcInvalid=\(historyCRCInvalidCount) latest=\(shortUUID)/\(typeKey)")
+                    log("[\(timestamp)] [HIST PROGRESS] packets=\(historyPacketCount) crcValid=\(historyCRCValidCount) crcInvalid=\(historyCRCInvalidCount) buffered=\(historicalBatchBuffer.count) synced=\(historicalSyncedCount)")
                 }
                 return
             }
@@ -1678,6 +1804,14 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
                             let timeStr = timeOnlyFormatter.string(from: now)
                             let reason = frame.crcValid ? "BAD_LEN" : "FAIL"
                             log("[\(timeStr)] [RX \(shortUUID)] 0x28 frame malformed | CRC: \(reason) | len=\(data.count)")
+                        }
+                    } else if frame.packetType == FrameCodec.historicalDataPacketType {
+                        if let sample = FrameCodec.decodeHistoricalData(frame: frame, receivedAtUTC: timestamp) {
+                            historicalBatchBuffer.append(sample)
+                        }
+                    } else if frame.packetType == FrameCodec.metadataPacketType {
+                        if let meta = FrameCodec.decodeMetadata(frame: frame) {
+                            flushHistoricalBatchAndHandleMetadata(on: peripheral, meta: meta)
                         }
                     } else if !frame.crcValid {
                         let timeStr = timeOnlyFormatter.string(from: now)

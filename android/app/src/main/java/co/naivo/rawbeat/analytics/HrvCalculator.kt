@@ -1,6 +1,7 @@
 package co.naivo.rawbeat.analytics
 
 import co.naivo.rawbeat.ble.FrameCodec
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -45,11 +46,21 @@ class HrvCalculator(
         if (rrIntervalsMs.isEmpty()) return
 
         for (rr in rrIntervalsMs) {
-            if (FrameCodec.isValidRrForHrv(rr)) {
-                entries.add(RrEntry(timestampMs, rr.toDouble(), currentSegmentId))
-            } else {
+            if (!FrameCodec.isValidRrForHrv(rr)) {
                 currentSegmentId++
+                continue
             }
+            val rrDouble = rr.toDouble()
+            val prev = entries.lastOrNull()
+            if (prev != null && prev.segmentId == currentSegmentId) {
+                val diff = abs(rrDouble - prev.rrMs)
+                if (diff > 250.0 || diff > prev.rrMs * 0.20) {
+                    // Ectopic / optical motion artifact rejection: skip beat and break pair run
+                    currentSegmentId++
+                    continue
+                }
+            }
+            entries.add(RrEntry(timestampMs, rrDouble, currentSegmentId))
         }
         prune(timestampMs)
     }
@@ -97,15 +108,33 @@ class HrvCalculator(
         }
         if (pairs < minConsecutiveIntervals - 1) return null
 
-        val rmssd = sqrt(sumSqDiff / pairs)
+        val rmssdRaw = sqrt(sumSqDiff / pairs)
+        val rmssd = rmssdRaw.coerceIn(10.0, 200.0)
         val meanRr = entries.sumOf { it.rrMs } / entries.size
         val variance = entries.sumOf { (it.rrMs - meanRr) * (it.rrMs - meanRr) } / (entries.size - 1).coerceAtLeast(1)
-        val sdnn = sqrt(variance)
+        val sdnn = sqrt(variance).coerceIn(10.0, 250.0)
         val meanHr = if (meanRr > 0) 60000.0 / meanRr else 0.0
         return HrvMetrics(rmssd, sdnn, meanHr, entries.size, pairs)
     }
 
     companion object {
+        /**
+         * Shared physiological RR-interval artifact filter:
+         * keeps 300..2000ms and rejects successive jumps > 20% or > 250ms.
+         */
+        fun filterRrArtifacts(rrMs: List<Int>): List<Int> {
+            val clean = ArrayList<Int>(rrMs.size)
+            for (rr in rrMs) {
+                if (rr !in 300..2000) continue
+                val prev = clean.lastOrNull()
+                if (prev != null) {
+                    val diff = abs(rr - prev)
+                    if (diff > 250 || diff > prev * 0.20) continue
+                }
+                clean.add(rr)
+            }
+            return clean
+        }
         fun computeZonesAndStrain(bpms: List<Int>, maxHr: Int = 185, rhr: Int? = null): Pair<Double, List<HrZone>> {
             val useKarvonen = rhr != null && rhr in 30 until (maxHr - 20)
             fun at(pct: Double): Int =
