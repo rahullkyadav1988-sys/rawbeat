@@ -1229,6 +1229,7 @@ def fetch_v12_overview(preview_sleep: bool = False) -> dict[str, Any]:
         "baselines_7d": computed["baselines_7d"],
         "sleep_planner": computed["sleep_planner"],
         "sleep_sessions": sleeps,
+        "sleep_diagnostic_reason": computed.get("diagnostic_reason"),
         "latest_sleep_epochs": latest_epochs,
         "daily_metrics": daily,
         "smart_alarms": alarms,

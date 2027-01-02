@@ -259,14 +259,17 @@ def analyze_historical_samples(
             "daily_metrics": [],
             "baselines_7d": {"hrv_rmssd": None, "rhr_bpm": None, "resp_rate_brpm": None, "days_ready": 0},
             "sleep_planner": compute_sleep_planner(sleep_need_min=sleep_need_min),
+            "diagnostic_reason": "No historical_samples or hr_samples found in SQLite.",
         }
 
     ordered = sorted(samples, key=lambda s: int(s["timestamp_ms"]))
     by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
     all_rr: list[float] = []
+    local_tz = datetime.now().astimezone().tzinfo or timezone.utc
     for s in ordered:
         ts_sec = int(s["timestamp_ms"]) / 1000.0
-        day_iso = datetime.fromtimestamp(ts_sec, tz=timezone.utc).strftime("%Y-%m-%d")
+        # Use local timezone boundary (e.g., NZDT) so overnight sessions stay grouped on the right night
+        day_iso = datetime.fromtimestamp(ts_sec, tz=local_tz).strftime("%Y-%m-%d")
         by_day[day_iso].append(s)
         try:
             rr_list = json.loads(s.get("rr_json") or "[]")
@@ -414,10 +417,18 @@ def analyze_historical_samples(
             sleep_epochs_by_session[sid] = epochs
 
     debt_latest = sleep_sessions[0]["debt_min"] if sleep_sessions else 0
+    diag_reason = None
+    if not sleep_sessions:
+        diag_reason = (
+            f"No sleep session created: total samples={len(ordered)}, "
+            f"min required epochs=15 (continuous 60s buckets). "
+            f"Verify overnight 0x28/0x2F recording and local timezone ({local_tz})."
+        )
     return {
         "sleep_sessions": sleep_sessions,
         "sleep_epochs_by_session": sleep_epochs_by_session,
         "daily_metrics": daily_metrics,
         "baselines_7d": baselines_7d,
         "sleep_planner": compute_sleep_planner(sleep_need_min=sleep_need_min, debt_min=debt_latest),
+        "diagnostic_reason": diag_reason,
     }

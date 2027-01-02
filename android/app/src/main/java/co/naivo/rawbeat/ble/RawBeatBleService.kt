@@ -17,8 +17,10 @@ import android.bluetooth.le.ScanCallback
 import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
@@ -109,17 +111,65 @@ class RawBeatBleService : Service() {
     private var sessionId: Long = -1L
     private var cmdSeq = 1
     private var scanTimeoutRunnable: Runnable? = null
+    private var reconnectRunnable: Runnable? = null
+    private var userRequestedDisconnect = false
+    private var reconnectAttempt = 0
+    private var passiveReconnectActive = false
+    private var lastKnownDevice: BluetoothDevice? = null
+    private val maxActiveReconnectAttempts = 5
     private val hrvCalc = HrvCalculator()
     private val pendingHistoryBatch = ArrayList<HistoricalSample>()
     private var rtcCheckedThisConn = false
     private var rtcSyncedThisConn = false
     private var lastHistoryBatchTrimPtr: Long? = null
     private var historyBatchesDrained = 0
+    private var btStateReceiverRegistered = false
+
+    private val btStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            when (state) {
+                BluetoothAdapter.STATE_OFF, BluetoothAdapter.STATE_TURNING_OFF -> {
+                    Log.d(TAG, "Bluetooth adapter turning off/off; cancelling reconnect timers")
+                    cancelScanTimeout()
+                    cancelReconnect()
+                    closeGattSafely()
+                    updateState { it.copy(status = "Bluetooth Off — waiting to resume", connected = false, recording = false) }
+                }
+                BluetoothAdapter.STATE_ON -> {
+                    Log.d(TAG, "Bluetooth adapter ON; scheduling auto-reconnect if not manually disconnected")
+                    if (!userRequestedDisconnect) {
+                        reconnectAttempt = 0
+                        passiveReconnectActive = false
+                        scheduleReconnect("bt_state_on")
+                    }
+                }
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
         db = PulseDatabase(applicationContext)
         ensureChannel()
+        if (!btStateReceiverRegistered) {
+            registerReceiver(btStateReceiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
+            btStateReceiverRegistered = true
+        }
+    }
+
+    override fun onDestroy() {
+        cancelScanTimeout()
+        cancelReconnect()
+        if (btStateReceiverRegistered) {
+            try {
+                unregisterReceiver(btStateReceiver)
+            } catch (_: Exception) { }
+            btStateReceiverRegistered = false
+        }
+        closeGattSafely()
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -127,7 +177,13 @@ class RawBeatBleService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         startForegroundCompat("RawBeat BLE Ready")
         when (intent?.action) {
-            ACTION_CONNECT -> startScan()
+            ACTION_CONNECT -> {
+                userRequestedDisconnect = false
+                reconnectAttempt = 0
+                passiveReconnectActive = false
+                cancelReconnect()
+                startScan()
+            }
             ACTION_RECORD_ON -> sendToggleHr(true)
             ACTION_RECORD_OFF -> sendToggleHr(false)
             ACTION_HISTORY_SYNC -> sendSafeHistorySync()
@@ -168,6 +224,89 @@ class RawBeatBleService : Service() {
     private fun cancelScanTimeout() {
         scanTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         scanTimeoutRunnable = null
+    }
+
+    private fun cancelReconnect() {
+        reconnectRunnable?.let { mainHandler.removeCallbacks(it) }
+        reconnectRunnable = null
+    }
+
+    private fun closeGattSafely() {
+        gattBusy = false
+        gattQueue.clear()
+        val old = gatt
+        gatt = null
+        try {
+            old?.disconnect()
+        } catch (_: Exception) { }
+        try {
+            old?.close()
+        } catch (_: Exception) { }
+    }
+
+    /**
+     * Two-tier reconnect state machine:
+     * Tier 1: Active fast retries with exponential backoff (autoConnect=false, TRANSPORT_LE) up to 5 attempts.
+     * Tier 2: Passive indefinite background reconnect (autoConnect=true, TRANSPORT_LE) using bonded MAC/device.
+     */
+    private fun scheduleReconnect(reason: String) {
+        if (userRequestedDisconnect) return
+        val btAdapter = adapter()
+        if (btAdapter == null || !btAdapter.isEnabled) {
+            Log.d(TAG, "scheduleReconnect($reason): adapter disabled; waiting for ACTION_STATE_CHANGED")
+            updateState { it.copy(status = "Waiting for Bluetooth...", connected = false, recording = false) }
+            return
+        }
+        cancelReconnect()
+
+        val lastMac = prefs().getString(KEY_LAST_MAC, null)
+        val device = lastKnownDevice ?: lastMac?.let {
+            try {
+                btAdapter.getRemoteDevice(it)
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        if (device == null) {
+            Log.d(TAG, "scheduleReconnect($reason): no known device/MAC; falling back to scan")
+            startScan()
+            return
+        }
+
+        if (reconnectAttempt < maxActiveReconnectAttempts) {
+            reconnectAttempt++
+            val delayMs = (1_500L * (1L shl (reconnectAttempt - 1))).coerceAtMost(30_000L)
+            Log.d(TAG, "Tier 1 active reconnect #$reconnectAttempt/$maxActiveReconnectAttempts in ${delayMs}ms (reason=$reason, mac=${device.address})")
+            updateState {
+                it.copy(
+                    status = "Reconnecting ($reconnectAttempt/$maxActiveReconnectAttempts) in ${delayMs / 1000}s...",
+                    connected = false,
+                    recording = false,
+                )
+            }
+            val r = Runnable {
+                reconnectRunnable = null
+                if (userRequestedDisconnect || BleStateBus.state.value.connected) return@Runnable
+                closeGattSafely()
+                Log.d(TAG, "Tier 1 connectGatt(autoConnect=false, TRANSPORT_LE) -> ${device.address}")
+                gatt = device.connectGatt(this@RawBeatBleService, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            }
+            reconnectRunnable = r
+            mainHandler.postDelayed(r, delayMs)
+        } else {
+            passiveReconnectActive = true
+            Log.d(TAG, "Tier 2 passive indefinite reconnect (autoConnect=true, TRANSPORT_LE) -> ${device.address}")
+            updateState {
+                it.copy(
+                    status = "Out of range • Waiting passively for strap...",
+                    connected = false,
+                    recording = false,
+                )
+            }
+            closeGattSafely()
+            gatt = device.connectGatt(this@RawBeatBleService, true, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        }
     }
 
     private fun startScan() {
@@ -225,12 +364,14 @@ class RawBeatBleService : Service() {
                         "(byUuid=$matchesServiceUuid, byName=$matchesName, byMac=$matchesLastMac)"
                 )
                 adapter()?.bluetoothLeScanner?.stopScan(this)
+                lastKnownDevice = result.device
                 updateState {
                     it.copy(
                         status = "Matched $displayName ($address, ${result.rssi} dBm) • Connecting...",
                         deviceName = displayName,
                     )
                 }
+                closeGattSafely()
                 gatt = result.device.connectGatt(
                     this@RawBeatBleService,
                     false,
@@ -273,6 +414,10 @@ class RawBeatBleService : Service() {
             Log.d(TAG, "onConnectionStateChange: status=$status newState=$newState device=${g.device.address}")
             if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                 cancelScanTimeout()
+                cancelReconnect()
+                reconnectAttempt = 0
+                passiveReconnectActive = false
+                lastKnownDevice = g.device
                 prefs().edit().putString(KEY_LAST_MAC, g.device.address).apply()
                 hrvCalc.reset()
                 rtcCheckedThisConn = false
@@ -294,16 +439,28 @@ class RawBeatBleService : Service() {
                         }
                     }
                 }
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED || status != BluetoothGatt.GATT_SUCCESS) {
+                val reason = when (status) {
+                    8 -> "link supervision timeout / out of range"
+                    19 -> "remote terminated"
+                    133 -> "GATT_ERROR (133)"
+                    else -> "status=$status"
+                }
+                Log.d(TAG, "Disconnected ($reason) — closing old BluetoothGatt cleanly")
                 gattBusy = false
                 gattQueue.clear()
                 if (sessionId > 0) {
                     db?.endSession(sessionId, Instant.now().toString(), BleStateBus.state.value.batteryPct)
                     sessionId = -1L
                 }
-                g.close()
+                try {
+                    g.close()
+                } catch (_: Exception) { }
                 if (gatt === g) gatt = null
-                updateState { it.copy(status = "Disconnected (status=$status)", connected = false, recording = false) }
+                updateState { it.copy(status = "Disconnected ($reason)", connected = false, recording = false) }
+                if (!userRequestedDisconnect) {
+                    scheduleReconnect(reason)
+                }
             }
         }
 
@@ -361,9 +518,15 @@ class RawBeatBleService : Service() {
             if (notifyChars.isNotEmpty()) {
                 enqueueGatt {
                     updateState { it.copy(status = "Ready (subscribed 0003/04/05)") }
-                    Log.d(TAG, "GATT setup complete; ready for commands — auto-starting TOGGLE_REALTIME_HR ON")
+                    Log.d(TAG, "GATT setup complete; auto-starting TOGGLE_REALTIME_HR ON + 0x16 backfill sync")
                     completeGattOp()
                     sendToggleHr(true)
+                    // Backfill missed packets from any walk-away/overnight gap
+                    mainHandler.postDelayed({
+                        if (BleStateBus.state.value.connected && !BleStateBus.state.value.isSyncing) {
+                            sendSafeHistorySync()
+                        }
+                    }, 1200L)
                 }
             }
         }
@@ -644,11 +807,11 @@ class RawBeatBleService : Service() {
     }
 
     private fun disconnectAndStop() {
+        userRequestedDisconnect = true
         cancelScanTimeout()
+        cancelReconnect()
         if (BleStateBus.state.value.recording) sendToggleHr(false)
-        gatt?.disconnect()
-        gatt?.close()
-        gatt = null
+        closeGattSafely()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }

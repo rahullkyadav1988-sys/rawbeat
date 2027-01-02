@@ -1,5 +1,6 @@
 package co.naivo.rawbeat.sleep
 
+import android.util.Log
 import co.naivo.rawbeat.data.SleepEpochRow
 import co.naivo.rawbeat.data.SleepSessionSummary
 import co.naivo.rawbeat.data.StoredHrPoint
@@ -25,10 +26,14 @@ object SleepStagingEngine {
         priorDebtMin: Int = 0,
         priorMidpointsMinOfDay: List<Double> = emptyList(),
     ): List<SleepSessionSummary> {
-        if (points.size < 20) return emptyList()
+        if (points.size < 20) {
+            Log.d("RawBeatSleep", "Skipped sleep staging: only ${points.size} HR points (need >= 20)")
+            return emptyList()
+        }
         val sorted = points.sortedBy { it.timestampMs }
         val medianHr = sorted.map { it.hrBpm }.sorted()[sorted.size / 2].toDouble()
         val restThreshold = (medianHr * 0.96).coerceAtLeast(profile.restingHr + 8.0)
+        Log.d("RawBeatSleep", "Evaluating ${sorted.size} points (medianHr=$medianHr, restThreshold=$restThreshold)")
 
         // Bucket into 60-second epochs
         val buckets = LinkedHashMap<Long, MutableList<StoredHrPoint>>()
@@ -61,11 +66,31 @@ object SleepStagingEngine {
                 activeWakeGap++
             } else {
                 if (current.size >= 20) episodes.add(current.toList())
+        if (episodes.isEmpty()) {
+            val maxGapSec = sorted.zipWithNext { a, b -> (b.timestampMs - a.timestampMs) / 1000L }.maxOrNull() ?: 0L
+            Log.d(
+                "RawBeatSleep",
+                "No sleep episode detected: epochs=${epochs.size}, restThreshold=${"%.1f".format(restThreshold)}, " +
+                    "maxGapSec=${maxGapSec}, minRequiredEpochs=20"
+            )
+        } else {
+            Log.d("RawBeatSleep", "Detected ${episodes.size} sleep episode(s) from ${epochs.size} epochs")
+        }
                 current = ArrayList()
                 activeWakeGap = 0
             }
         }
         if (current.size >= 20) episodes.add(current.toList())
+        if (episodes.isEmpty()) {
+            val maxGapSec = sorted.zipWithNext { a, b -> (b.timestampMs - a.timestampMs) / 1000L }.maxOrNull() ?: 0L
+            Log.d(
+                "RawBeatSleep",
+                "No sleep episode detected: epochs=${epochs.size}, restThreshold=${"%.1f".format(restThreshold)}, " +
+                    "maxGapSec=${maxGapSec}, minRequiredEpochs=20"
+            )
+        } else {
+            Log.d("RawBeatSleep", "Detected ${episodes.size} sleep episode(s) from ${epochs.size} epochs")
+        }
 
         return episodes.map { epList ->
             val startMs = epList.first().tsMs

@@ -120,6 +120,9 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     private var batteryStart: Int?
     private var batteryEnd: Int?
 
+    private var reconnectTimer: Timer?
+    private var reconnectAttempt = 0
+    private var isShuttingDown = false
     private var scanTimer: Timer?
     private var connectTimer: Timer?
     private var readTimer: Timer?
@@ -252,6 +255,9 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
     private func handleShutdownSignal(name: String) {
         guard !didFinishDiagnostic else { return }
+        isShuttingDown = true
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
         log("\n[SIGNAL] Received \(name). Cleaning up...")
         if state == .collectingProprietary, let peripheral = target {
             if mode == .record {
@@ -347,6 +353,8 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     }
 
     private func invalidateAllTimers() {
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
         scanTimer?.invalidate()
         scanTimer = nil
         connectTimer?.invalidate()
@@ -488,11 +496,84 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         exit(exitCode)
     }
 
+    private func scheduleRecordReconnect(reason: String) {
+        guard mode == .record, !isShuttingDown, !didFinishDiagnostic else { return }
+        reconnectTimer?.invalidate()
+        scanTimer?.invalidate()
+        scanTimer = nil
+        connectTimer?.invalidate()
+        connectTimer = nil
+        readTimer?.invalidate()
+        readTimer = nil
+        notifyStateTimer?.invalidate()
+        notifyStateTimer = nil
+        collectionTimer?.invalidate()
+        collectionTimer = nil
+        historyIdleTimer?.invalidate()
+        historyIdleTimer = nil
+        target = nil
+        pendingServiceDiscoveries.removeAll()
+        targetCharacteristics.removeAll()
+        proprietaryCharacteristics.removeAll()
+        activeProprietaryNotifyChars.removeAll()
+        pendingProprietarySubscribes.removeAll()
+        pendingProprietaryUnsubscribes.removeAll()
+
+        reconnectAttempt += 1
+        let delay = min(60.0, 2.0 * pow(2.0, Double(min(reconnectAttempt - 1, 5))))
+        log(String(format: "[RECONNECT] Attempt #%d in %.0fs (reason: %@)", reconnectAttempt, delay, reason))
+        setState(.idle)
+        updateSyncState(isSyncing: false, logLine: "Reconnecting in \(Int(delay))s (\(reason))")
+
+        reconnectTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            guard let self = self, !self.isShuttingDown, !self.didFinishDiagnostic else { return }
+            self.reconnectTimer = nil
+            guard self.central.state == .poweredOn else {
+                self.log("[RECONNECT] Bluetooth not poweredOn yet; waiting for centralManagerDidUpdateState.")
+                return
+            }
+            self.startScanning()
+        }
+    }
+
+    private func startScanning() {
+        setState(.scanning)
+        log("Scanning for WHOOP...")
+        central.scanForPeripherals(withServices: nil, options: nil)
+
+        scanTimer?.invalidate()
+        scanTimer = Timer.scheduledTimer(
+            withTimeInterval: Self.scanTimeoutInterval,
+            repeats: false
+        ) { [weak self] _ in
+            guard let self = self, self.state == .scanning else { return }
+            self.central.stopScan()
+            if self.mode == .record && !self.isShuttingDown {
+                self.log("[TIMEOUT] Scan timeout (\(Int(Self.scanTimeoutInterval))s). Scheduling auto-reconnect...")
+                self.scheduleRecordReconnect(reason: "scan_timeout")
+                return
+            }
+            self.log("[TIMEOUT] Scan timeout (\(Int(Self.scanTimeoutInterval))s): no WHOOP peripheral discovered.")
+            self.setState(.failed)
+            self.finish(exitCode: 2)
+        }
+    }
+
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         log("[BT] Central state: \(centralStateDescription(central.state)) (\(central.state.rawValue))")
 
         guard central.state == .poweredOn else {
-            if central.state == .unauthorized || central.state == .unsupported || central.state == .poweredOff {
+            if central.state == .unauthorized || central.state == .unsupported {
+                log("Bluetooth not ready: \(centralStateDescription(central.state))")
+                setState(.failed)
+                finish(exitCode: 1)
+            } else if central.state == .poweredOff && mode == .record && !isShuttingDown {
+                log("[BT] Bluetooth powered off; waiting for power-on to auto-reconnect.")
+                scanTimer?.invalidate()
+                connectTimer?.invalidate()
+                setState(.disconnected)
+                updateSyncState(isSyncing: false, logLine: "Bluetooth off — waiting")
+            } else if central.state == .poweredOff {
                 log("Bluetooth not ready: \(centralStateDescription(central.state))")
                 setState(.failed)
                 finish(exitCode: 1)
@@ -500,22 +581,15 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             return
         }
 
-        guard state == .idle else { return }
-
-        setState(.scanning)
-        log("Scanning for WHOOP...")
-        central.scanForPeripherals(withServices: nil, options: nil)
-
-        scanTimer = Timer.scheduledTimer(
-            withTimeInterval: Self.scanTimeoutInterval,
-            repeats: false
-        ) { [weak self] _ in
-            guard let self = self, self.state == .scanning else { return }
-            self.central.stopScan()
-            self.log("[TIMEOUT] Scan timeout (\(Int(Self.scanTimeoutInterval))s): no WHOOP peripheral discovered.")
-            self.setState(.failed)
-            self.finish(exitCode: 2)
+        if mode == .record && (state == .disconnected || state == .idle) && !isShuttingDown {
+            reconnectTimer?.invalidate()
+            reconnectTimer = nil
+            startScanning()
+            return
         }
+
+        guard state == .idle else { return }
+        startScanning()
     }
 
     func centralManager(
@@ -552,9 +626,14 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
             repeats: false
         ) { [weak self] _ in
             guard let self = self, self.state == .connecting else { return }
+            self.central.cancelPeripheralConnection(peripheral)
+            if self.mode == .record && !self.isShuttingDown {
+                self.log("[TIMEOUT] Connection timeout (\(Int(Self.connectTimeoutInterval))s). Scheduling auto-reconnect...")
+                self.scheduleRecordReconnect(reason: "connect_timeout")
+                return
+            }
             self.log("[TIMEOUT] Connection timeout (\(Int(Self.connectTimeoutInterval))s).")
             self.setState(.failed)
-            self.central.cancelPeripheralConnection(peripheral)
             self.finish(exitCode: 2)
         }
     }
@@ -565,6 +644,9 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
     ) {
         connectTimer?.invalidate()
         connectTimer = nil
+        reconnectTimer?.invalidate()
+        reconnectTimer = nil
+        reconnectAttempt = 0
 
         setState(.connected)
         log("\nCONNECTION SUCCESSFUL")
@@ -583,6 +665,10 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
 
         let detail = error.map(formatError) ?? "Unknown error"
         log("Connection failed: \(detail)")
+        if mode == .record && !isShuttingDown {
+            scheduleRecordReconnect(reason: "didFailToConnect")
+            return
+        }
         setState(.failed)
         finish(exitCode: 1)
     }
@@ -637,6 +723,10 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         liveHRStopWaitTimer?.invalidate()
         liveHRStopWaitTimer = nil
         finalizeSessionIfOpen()
+        if mode == .record && !isShuttingDown {
+            scheduleRecordReconnect(reason: error?.localizedDescription ?? "unexpected_disconnect")
+            return
+        }
         printSummary()
         finish(exitCode: error == nil ? 0 : 1)
     }
@@ -1384,6 +1474,15 @@ final class RawBeatCore: NSObject, CBCentralManagerDelegate, CBPeripheralDelegat
         } else if label == "ON" {
             liveHROnWriteStatus = statusText
             if mode == .record {
+                // Trigger 0x16 historical backfill after live HR is confirmed ON so walk-away/overnight gaps sync
+                if let cmdChar = proprietaryCharacteristics[Self.proprietaryCmdToStrapUUID] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        guard let self = self, self.state == .collectingProprietary, !self.historyDrainActive else { return }
+                        self.log("[RECORD] Triggering post-connect 0x16 historical sync backfill...")
+                        self.historyDrainActive = true
+                        self.sendHistoryRequest(on: peripheral, cmdChar: cmdChar)
+                    }
+                }
                 if let duration = recordDurationSeconds {
                     log("[RECORD] Recording live HR/RR to SQLite for \(Int(duration))s...")
                     collectionTimer?.invalidate()
